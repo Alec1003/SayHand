@@ -23,7 +23,7 @@ pub async fn run(cfg: Config, auth: Auth, prompts: Prompts, meta: &Path, dir: &P
     let logs = Path::new(&cfg.log.dir);
     let log = Log::open(logs, true)?;
     let ledger = Ledger::open(&logs.join("costs.jsonl"), cfg.budget.for_tests(), cfg.provider.price.clone())?.on_plan(auth.plan().is_some());
-    let vision = Vision { http: client()?, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case: Case { small: cfg.provider.small_height > 0, parts: cfg.provider.api == Api::DeepSeek, ..Case::default() }, line: None };
+    let vision = Vision { http: client()?, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case: Case { small: cfg.provider.small_height > 0, parts: cfg.provider.api == Api::DeepSeek, twice: cfg.provider.second_look, ..Case::default() }, line: None };
     let mut sent = (0, 0);
     let mut closer = 0;
     vision.warm().await;
@@ -40,15 +40,21 @@ pub async fn run(cfg: Config, auth: Auth, prompts: Prompts, meta: &Path, dir: &P
             };
             let instr = t["instr"].as_str().unwrap_or("");
             let text = format!("What the user has said in this task: {instr}\nSilence since the last word: 900 ms\nSteps so far: none");
-            let (t0, mut first, mut got, mut error) = (Instant::now(), None, None, None);
-            let mut used = Value::Null;
+            let (t0, mut aimed, mut first, mut got, mut error) = (Instant::now(), None, None, None, None);
+            let (mut used, mut what) = (Value::Null, None);
             let native = (frame.w, frame.h);
             sent = vision.size(&frame, vision.case.small);
             let on = |size, e| match e {
                 ModelEv::Aim { x, y } => {
-                    first.get_or_insert_with(|| (t0.elapsed().as_millis() as u64, to_native(x, y, size, native)));
+                    aimed.get_or_insert_with(|| (t0.elapsed().as_millis() as u64, to_native(x, y, size, native)));
                 }
-                ModelEv::Call { action, .. } => drop(got.get_or_insert(action)),
+                ModelEv::Call { action, target, .. } => {
+                    what = what.take().or(target.map(|t| t.what));
+                    if let (None, Some((x, y))) = (&first, action.point()) {
+                        first = Some((t0.elapsed().as_millis() as u64, to_native(x, y, size, native)));
+                    }
+                    got.get_or_insert(action);
+                }
                 ModelEv::End { usage, .. } => used = usage,
                 ModelEv::Failed(e) => error = Some(e),
                 _ => {}
@@ -63,7 +69,7 @@ pub async fn run(cfg: Config, auth: Auth, prompts: Prompts, meta: &Path, dir: &P
             if let Some((ms, _)) = first {
                 ready.push(ms);
             }
-            log.ev("bench", json!({"page": page, "key": t["key"], "ms": first.map(|f| f.0), "point": first.map(|f| f.1), "box": b, "hit": hit,
+            log.ev("bench", json!({"page": page, "key": t["key"], "ms": first.map(|f| f.0), "point": first.map(|f| f.1), "aimed": aimed, "box": b, "hit": hit, "target": what,
                 "action": got.as_ref().map(Action::describe), "error": error, "usage": used}));
             if !hit {
                 println!("未命中：{page}/{} {instr} -> {:?} {:?} 目标 {b:?} {}", t["key"], got.map(|g| g.describe()), first, error.unwrap_or_default());

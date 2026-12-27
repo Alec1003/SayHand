@@ -626,6 +626,11 @@ pub async fn logout() -> Result<()> {
     Ok(())
 }
 
+/// Somebody is signed in and has agreed to the use of the plan. Does not go online.
+pub fn signed_in() -> bool {
+    Plan::open().is_ok()
+}
+
 /// One line for `check`; does not go online.
 pub fn status() -> String {
     match Plan::open() {

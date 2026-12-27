@@ -36,6 +36,7 @@ pub struct Log {
     t0: Instant,
     audio0: Arc<OnceLock<Instant>>,
     text: bool,
+    thoughts: bool,
 }
 
 impl Out {
@@ -75,12 +76,12 @@ impl Log {
         let stem = format!("run-{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), std::process::id());
         let file = File::create(dir.join(format!("{stem}.jsonl")))?;
         let out = Out { file, dir: dir.into(), stem, part: 1, written: 0, most: PART, keep_days: 0, max_total: 0, tidied: Instant::now() };
-        Ok(Self { out: Arc::new(Mutex::new(out)), t0: Instant::now(), audio0: Arc::default(), text })
+        Ok(Self { out: Arc::new(Mutex::new(out)), t0: Instant::now(), audio0: Arc::default(), text, thoughts: false })
     }
 
     /// As the settings say.
     pub fn start(cfg: &config::Log) -> Result<Self> {
-        let log = Self::open(Path::new(&cfg.dir), cfg.text)?;
+        let log = Self { thoughts: cfg.thoughts, ..Self::open(Path::new(&cfg.dir), cfg.text)? };
         let mut o = log.out.lock().unwrap();
         (o.keep_days, o.max_total) = (cfg.keep_days, cfg.max_total_mb << 20);
         if o.max_total > 0 {
@@ -113,6 +114,11 @@ impl Log {
 
     pub fn private(&self, s: &str) -> Value {
         if self.text { json!(s) } else { json!({"chars": s.chars().count()}) }
+    }
+
+    /// What a model has thought. It repeats what was said and what is on the screen, so it has a setting of its own.
+    pub fn thoughts(&self, s: &str) -> Value {
+        if self.thoughts { json!(s) } else { json!({"chars": s.chars().count()}) }
     }
 
     /// A step with private text: the function's name is kept, so the log still says what kind of step it was.

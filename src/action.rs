@@ -61,10 +61,17 @@ pub enum Action {
     SwitchDisplay { screen: i32 },
     /// See earlier screens again.
     LookBack { pages: Vec<i32> },
+    /// Look up what the user did with us on these days, written like 2026-12-26.
+    PastDays { from: String, to: String },
+    /// The user has said how they want things from now on. What of it is kept is found out from their own words alone, so nothing is said here.
+    Remember,
     /// See the screen sharply once; or only the part between two corners, as large as it can be shown.
     LookCloser { part: Option<[i32; 4]> },
+    /// With the next screenshot, see how the part between two corners has looked meanwhile.
+    Watch { part: [i32; 4] },
     /// What the user reads at the top of the screen while this task goes on; None: nothing in particular.
-    Task { name: Option<String> },
+    /// `lasting`: it goes on until the user says that it is over, however long nothing is to be done for it.
+    Task { name: Option<String>, lasting: bool },
     /// Written down for later, when old screenshots are gone.
     TakeNote { text: String },
     /// Words for the user, who cannot hear us: an answer, a result, or why something cannot be done.
@@ -95,19 +102,21 @@ pub fn draws(name: &str) -> bool {
 
 /// Nothing after one of these can count: what to do then depends on the user, on another picture, or there is nothing left to do.
 pub fn ends_the_answer(name: &str) -> bool {
-    ["wait", "ask_confirm", "switch_display", "look_back", "look_closer", "done"].contains(&name)
+    ["wait", "ask_confirm", "switch_display", "look_back", "past_days", "look_closer", "done"].contains(&name)
 }
 
 /// Neither done to the computer nor drawn on the screen: they may stand anywhere in an answer.
 pub fn aside(name: &str) -> bool {
-    ["task", "take_note"].contains(&name)
+    ["task", "take_note", "remember", WATCH].contains(&name)
 }
 
 /// The function that takes a list of steps. Asked for one function call for each step, the model gives one step an answer, however much it is told
 /// that it could give more; asked for a list, it writes them all down.
 pub const ACT: &str = "act";
-const STEPS: [&str; 15] =
-    ["click", "double_click", "right_click", "move", "drag", "hold", "release", "scroll", "type_text", "hotkey", "open_app", "pause", "wait", "task", "take_note"];
+const STEPS: [&str; 16] =
+    ["click", "double_click", "right_click", "move", "drag", "hold", "release", "scroll", "type_text", "hotkey", "open_app", "pause", "wait", "task", "take_note", WATCH];
+/// Only offered if the settings say so.
+pub const WATCH: &str = "watch";
 
 /// One of the steps `act` takes.
 pub fn is_step(name: &str) -> bool {
@@ -115,10 +124,10 @@ pub fn is_step(name: &str) -> bool {
 }
 
 /// How each step is written, for a model that has written one that cannot be read.
-const WRITTEN: [&str; 15] = [
-    r#"{"do":"click","x":700,"y":80}"#,
-    r#"{"do":"double_click","x":60,"y":120}"#,
-    r#"{"do":"right_click","x":700,"y":80}"#,
+const WRITTEN: [&str; 16] = [
+    r#"{"do":"click","target":"右上角的关闭小叉","small":true,"x":700,"y":80}"#,
+    r#"{"do":"double_click","target":"桌面上的回收站图标","small":false,"x":60,"y":120}"#,
+    r#"{"do":"right_click","target":"文件列表里的报告.docx","small":false,"x":700,"y":80}"#,
     r#"{"do":"move","x":700,"y":80}"#,
     r#"{"do":"drag","x":200,"y":300,"to_x":600,"to_y":300}"#,
     r#"{"do":"hold","keys":"ctrl"}"#,
@@ -131,11 +140,13 @@ const WRITTEN: [&str; 15] = [
     r#"{"do":"wait"}"#,
     r#"{"do":"task","name":"比较价格"}"#,
     r#"{"do":"take_note","text":"第一家 30 元"}"#,
+    r#"{"do":"watch","x":600,"y":80,"to_x":900,"to_y":200}"#,
 ];
 
 /// What to tell the model about a step the program could not read: `name` is what it called it. `tools`: the functions it was offered.
 pub fn how_to_write(name: &str, tools: &Value) -> String {
-    if let Some(i) = STEPS.iter().position(|s| *s == name) {
+    let offered = |name: &str| name != WATCH || tools[0]["parameters"]["properties"]["steps"]["items"]["anyOf"].as_array().is_some_and(|s| s.iter().any(|s| s["properties"]["do"]["enum"][0] == WATCH));
+    if let Some(i) = STEPS.iter().position(|s| *s == name && offered(name)) {
         return format!("something in it is missing or of the wrong kind; this one is written like {}", WRITTEN[i]);
     }
     let function = tools.as_array().into_iter().flatten().find(|f| f["name"] == name && name != ACT);
@@ -144,7 +155,7 @@ pub fn how_to_write(name: &str, tools: &Value) -> String {
         return format!("something in it is missing or of the wrong kind; {name} needs {}", fields.join(", "));
     }
     let what = if name.is_empty() || name == ACT { "every step has to begin with \"do\" and its kind" } else { "there is no such step" };
-    format!("{what}. These are all there are, by example: {}. Pressing keys is always hotkey. A click with a key held down is three steps: hold, click, release", WRITTEN.join(" "))
+    format!("{what}. These are all there are, by example: {}. Pressing keys is always hotkey. A click with a key held down is three steps: hold, click, release", WRITTEN[..WRITTEN.len() - !offered(WATCH) as usize].join(" "))
 }
 
 /// Longer waits are for `wait`, which looks at the screen meanwhile.
@@ -188,12 +199,15 @@ impl Action {
             "ask_confirm" => Self::AskConfirm { what: s("what")? },
             "switch_display" => Self::SwitchDisplay { screen: n("screen")? },
             "look_back" => Self::LookBack { pages: f.get("pages")?.as_array()?.iter().map(|v| v.as_i64().map(|v| v as i32)).collect::<Option<_>>()? },
+            "past_days" => Self::PastDays { from: s("from")?, to: s("to")? },
+            "remember" => Self::Remember,
             "look_closer" => {
                 let corners = ["x", "y", "to_x", "to_y"].map(n);
                 let part = corners.iter().all(Option::is_some).then(|| corners.map(|v| v.unwrap_or_default()));
                 Self::LookCloser { part: if corners.iter().any(Option::is_some) { Some(part?) } else { None } }
             }
-            "task" => Self::Task { name: maybe("name")? },
+            WATCH => Self::Watch { part: [n("x")?, n("y")?, n("to_x")?, n("to_y")?] },
+            "task" => Self::Task { name: maybe("name")?, lasting: f.get("lasting").and_then(Value::as_bool).unwrap_or(false) },
             "take_note" => Self::TakeNote { text: s("text")? },
             "reply" => {
                 Self::Reply { near: n("x").zip(n("y")), look: look("plate")?, stay: stay()?, text: s("text")?, finished: f.get("finished")?.as_bool()? }
@@ -247,6 +261,11 @@ impl Action {
     /// Only draws or writes over the screen.
     pub fn is_mark(&self) -> bool {
         draws(&self.name())
+    }
+
+    /// Shows the user something on the screen, other than an answer in words. A wrong one is soon put right.
+    pub fn points_out(&self) -> bool {
+        matches!(self, Self::Draw { .. } | Self::Label { .. } | Self::MoveMark { .. } | Self::Restyle { .. } | Self::ShowAgain { .. })
     }
 
     /// Presses a mouse button at a point.
@@ -331,9 +350,12 @@ impl Action {
             Self::AskConfirm { what } => format!("请求确认：{what}"),
             Self::SwitchDisplay { screen } => format!("切换到屏幕 {screen}"),
             Self::LookBack { .. } => "查看之前的画面".into(),
+            Self::PastDays { .. } => "查看使用记录".into(),
+            Self::Remember => "记住偏好".into(),
             Self::LookCloser { part: None } => "请求清晰截图".into(),
             Self::LookCloser { .. } => "放大局部".into(),
-            Self::Task { name } => name.as_ref().map_or("隐藏任务名".into(), |n| format!("任务“{n}”")),
+            Self::Watch { .. } => "留意一处的变化".into(),
+            Self::Task { name, .. } => name.as_ref().map_or("隐藏任务名".into(), |n| format!("任务“{n}”")),
             Self::TakeNote { text } => format!("记下：{text}"),
             Self::Reply { text, .. } => format!("回复：{text}"),
             Self::Draw { pen, text, .. } => {
@@ -371,9 +393,12 @@ impl Action {
             Self::AskConfirm { what } => format!("ask_confirm({what:?})"),
             Self::SwitchDisplay { screen } => format!("switch_display({screen})"),
             Self::LookBack { pages } => format!("look_back({})", pages.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")),
+            Self::PastDays { from, to } => format!("past_days({from} to {to})"),
+            Self::Remember => "remember".into(),
             Self::LookCloser { part: None } => "look_closer".into(),
             Self::LookCloser { part: Some([x, y, a, b]) } => format!("look_closer({x}, {y} to {a}, {b})"),
-            Self::Task { name } => name.as_ref().map_or("task(null)".into(), |n| format!("task({n:?})")),
+            Self::Watch { part: [x, y, a, b] } => format!("watch({x}, {y} to {a}, {b})"),
+            Self::Task { name, lasting } => name.as_ref().map_or("task(null)".into(), |n| format!("task({n:?}{})", if *lasting { ", lasting" } else { "" })),
             Self::TakeNote { text } => format!("take_note({text:?})"),
             Self::Reply { text, finished, .. } => format!("reply({text:?}, finished={finished})"),
             Self::Draw { id, pen, text, points, .. } => {
@@ -506,22 +531,36 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
     let stay = json!({"type": "string", "enum": annotate::STAYS, "description": p.tool("stay")});
     let mark = json!({"type": "string", "description": p.tool("mark_id")});
     let xy = json!({"x": int, "y": int});
+    // a model that finds small things only at the second look says what it is after, and whether it is small. In words first: that alone
+    // makes it hit more often
+    let pressed = if case.parts {
+        let mut all = json!({"target": {"type": "string", "description": p.tool("target")}, "small": {"type": "boolean", "description": p.tool("small")}, "x": int, "y": int});
+        if !case.twice {
+            all.as_object_mut().expect("object").shift_remove("small");
+        }
+        all
+    } else {
+        xy.clone()
+    };
     let f = |name: &str, props: Value| {
         let required: Vec<_> = props.as_object().unwrap().keys().cloned().collect();
         json!({"type": "function", "name": name, "description": p.tool(name), "strict": true,
             "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
     };
-    let steps: Vec<Value> = STEPS.iter().map(|&name| {
+    let steps: Vec<Value> = STEPS.iter().filter(|&&name| name != WATCH || case.film).map(|&name| {
         let fields = match name {
             "scroll" => json!({"x": int, "y": int, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": int}),
-            "drag" => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
+            "drag" | WATCH => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
             "type_text" | "take_note" => json!({"text": string}),
             "hotkey" | "hold" => json!({"keys": string}),
             "open_app" => json!({"name": string}),
+            // only where everything that is said reaches the model as long as the task goes on
+            "task" if case.open_task && !case.whole => json!({"name": {"type": ["string", "null"]}, "lasting": {"type": "boolean", "description": p.tool("task_lasting")}}),
             "task" => json!({"name": {"type": ["string", "null"]}}),
             "pause" => json!({"ms": int}),
             "release" | "wait" => json!({}),
-            _ => xy.clone(),
+            "move" => xy.clone(),
+            _ => pressed.clone(),
         };
         // what kind of step it is comes first, so that it can be begun while the next ones are still on their way
         let mut props = Map::from_iter([("do".to_string(), json!({"type": "string", "enum": [name]}))]);
@@ -531,9 +570,17 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         let about = p.tool(if name == "wait" { "act_wait" } else { name });
         json!({"type": "object", "description": about, "properties": props, "required": required, "additionalProperties": false})
     }).collect();
-    let mut all = vec![f(ACT, json!({"steps": {"type": "array", "items": {"anyOf": steps}}}))];
+    let mut act = f(ACT, json!({"steps": {"type": "array", "items": {"anyOf": steps}}}));
+    if case.film {
+        act["description"] = json!(format!("{}{}", p.tool(ACT), p.tool("act_film")));
+    }
+    let mut all = vec![act];
     if case.parts {
-        all.push(f("look_closer", json!({"x": int, "y": int, "to_x": int, "to_y": int})));
+        let mut look = f("look_closer", json!({"x": int, "y": int, "to_x": int, "to_y": int}));
+        if case.twice {
+            look["description"] = json!(format!("{}{}", p.tool("look_closer"), p.tool("look_closer_second_look")));
+        }
+        all.push(look);
     } else if case.small {
         all.push(f("look_closer", json!({})));
     }
@@ -556,6 +603,12 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         all.push(f("switch_display", json!({"screen": int})));
     }
     all.push(f("look_back", json!({"pages": {"type": "array", "items": int}})));
+    if case.records {
+        all.push(f("past_days", json!({"from": string, "to": string})));
+    }
+    if case.memory {
+        all.push(f("remember", json!({})));
+    }
     if case.ask_first {
         all.push(f("ask_confirm", json!({"what": string})));
     }
@@ -563,6 +616,23 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         "text": {"type": "string", "description": p.tool("reply_text")}, "finished": {"type": "boolean"}})));
     all.push(f("done", json!({})));
     json!(all)
+}
+
+/// What a second look at a place is answered with.
+pub fn second_look_tools(p: &Prompts) -> Value {
+    let int = json!({"type": "integer"});
+    let f = |name: &str, props: Value, required: Value| {
+        json!({"type": "function", "name": name, "description": p.tool(&format!("second_{name}")), "strict": true,
+            "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
+    };
+    json!([f("point", json!({"x": int, "y": int}), json!(["x", "y"])), f("not_here", json!({}), json!([]))])
+}
+
+/// What the user's lasting wishes are answered with: lines to take away, by their numbers, and lines to add. What is not named stays as it is.
+pub fn wish_tools(p: &Prompts) -> Value {
+    let list = |of: &str| json!({"type": "array", "items": {"type": of}});
+    json!([{"type": "function", "name": "change", "description": p.tool("change"), "strict": true,
+        "parameters": {"type": "object", "properties": {"remove": list("integer"), "add": list("string")}, "required": ["remove", "add"], "additionalProperties": false}}])
 }
 
 /// The steps of a list that is still arriving: the text of each, and whether it is complete.
@@ -648,9 +718,27 @@ mod tests {
         let f = |name: &str, s: &str| Action::from_fields(name, &fields(s).closed).unwrap();
         let a = f("task", r#"{"name":"查申请方法"}"#);
         assert!(a.private() && !a.by_hand() && !a.is_mark() && aside(&a.name()) && a.describe() == "task(\"查申请方法\")");
-        assert_eq!(f("task", r#"{"name":null}"#), Action::Task { name: None });
+        assert_eq!(f("task", r#"{"name":null}"#), Action::Task { name: None, lasting: false });
+        assert!(matches!(f("task", r#"{"name":"听会议","lasting":true}"#), Action::Task { lasting: true, .. }));
         assert!(aside(&f("take_note", r#"{"text":"官网没有写"}"#).name()) && !aside("click"));
         assert!(ends_the_answer(&f("look_closer", "{}").name()), "what comes next depends on that picture");
+    }
+
+    #[test]
+    fn looking_up_and_remembering() {
+        let f = |name: &str, s: &str| Action::from_fields(name, &fields(s).closed);
+        let a = f("past_days", r#"{"from":"2026-12-25","to":"2026-12-26"}"#).unwrap();
+        assert!(ends_the_answer(&a.name()) && !a.by_hand() && !a.private() && a.describe() == "past_days(2026-12-25 to 2026-12-26)", "what it says is needed first");
+        assert_eq!(f("past_days", r#"{"from":"2026-12-25""#), None);
+        let r = f("remember", "{}").unwrap();
+        assert!(aside(&r.name()) && !ends_the_answer(&r.name()) && !r.is_mark() && !r.by_hand());
+        // nothing the model writes can end up in what is kept
+        let p = &Prompts::default();
+        let all = tools(p, Case { memory: true, records: true, ..Case::default() });
+        let of = |name: &str| all.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["parameters"]["properties"].as_object().unwrap().len();
+        assert_eq!((of("remember"), of("past_days")), (0, 2));
+        assert_eq!(wish_tools(p)[0]["parameters"]["required"], json!(["remove", "add"]));
+        assert!(["remember", "past_days", "change"].iter().all(|n| !p.tool(n).is_empty()));
     }
 
     #[test]
@@ -743,11 +831,11 @@ mod tests {
     #[test]
     fn tool_schemas_are_strict() {
         let p = &Prompts::default();
-        let case = |on: bool| Case { screens: on, small: on, parts: false, ask_first: on, elevated: false, whole: false };
+        let case = |on: bool| Case { screens: on, small: on, ask_first: on, film: on, memory: on, records: on, ..Case::default() };
         let names = |on| tools(p, case(on)).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert!(!names(false).contains(&"switch_display".into()), "nothing to switch with one display");
         assert!(!names(false).contains(&"ask_confirm".into()), "switched off by the user");
-        assert_eq!(names(true).len(), names(false).len() + 3);
+        assert_eq!(names(true).len(), names(false).len() + 5);
         assert_eq!(names(true).last().unwrap(), "done");
         for n in ["reply", "draw", "label", "edit_text", "move_mark", "erase", "restyle"] {
             assert!(names(false).contains(&n.into()), "{n}");
@@ -771,6 +859,9 @@ mod tests {
             assert_eq!(t["strict"], true);
             described(t);
         }
+        // that something was agreed on for good matters only where everything that is said is heard meanwhile
+        let task = |open_task, whole| tools(p, Case { open_task, whole, ..case(false) })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"].as_array().unwrap().iter().find(|s| s["properties"]["do"]["enum"][0] == "task").unwrap()["required"].clone();
+        assert_eq!([task(true, false), task(true, true), task(false, false)], [json!(["do", "name", "lasting"]), json!(["do", "name"]), json!(["do", "name"])]);
         let all = tools(p, case(true));
         assert_eq!(all[0]["name"], ACT);
         let kinds = all[0]["parameters"]["properties"]["steps"]["items"]["anyOf"].as_array().unwrap();
@@ -778,6 +869,14 @@ mod tests {
         assert_eq!(kinds[0]["required"], json!(["do", "x", "y"]), "nothing that the executor would not need");
         let both: Vec<_> = names(true).into_iter().filter(|n| STEPS.contains(&n.as_str())).collect();
         assert_eq!(both, ["wait"], "one way to say it, but waiting comes after some steps or by itself, and then also for the user");
+        // whoever can have parts enlarged says what it presses, before it says where
+        let d = &Prompts::of(crate::config::Api::DeepSeek);
+        let needs = |twice, i: usize| tools(d, Case { parts: true, twice, ..case(false) })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"][i]["required"].clone();
+        assert!((0..3).all(|i| needs(true, i) == json!(["do", "target", "small", "x", "y"]) && needs(false, i) == json!(["do", "target", "x", "y"])));
+        assert_eq!(needs(true, 3), json!(["do", "x", "y"]));
+        described(&tools(d, Case { parts: true, twice: true, ..case(true) }));
+        let p = d;
+        assert!(second_look_tools(p).as_array().unwrap().iter().all(|t| t["strict"] == true && !t["description"].as_str().unwrap().is_empty()));
         // the part that takes longest comes last
         for (name, last) in [("draw", "points"), ("label", "text"), ("edit_text", "text")] {
             let all = tools(p, case(false));

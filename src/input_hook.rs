@@ -1,9 +1,10 @@
 //! Watches the real mouse and keyboard. Moving the mouse is always free, because we have a pointer of our own.
 //! A real click, a turn of the wheel or a key press means the user takes over: the executor stops before the next event.
 use crate::annotate::Watch;
-use crate::keys::{ALT, CTRL, Combo, ESC, SHIFT, modifier};
+use crate::chord::Chord;
+use crate::keys::{ALT, CTRL, Combo, Hold, ESC, MOUSE4, MOUSE5, RIGHT_ALT, SHIFT, modifier};
 use crate::pointer_lease::{Lease, Verdict};
-use crate::overlay::StopButton;
+use crate::overlay::{Press, StopButton};
 use anyhow::{Result, anyhow};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -11,10 +12,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Windows repeats a key that is held at least this often, whatever the user has set.
-const REPEATS: Duration = Duration::from_millis(1500);
+pub const REPEATS: Duration = Duration::from_millis(1500);
+
+/// Volume and media keys.
+const VOLUME: std::ops::RangeInclusive<u16> = 0xAD..=0xB7;
 
 /// Which kind of input took over. Never which key: that is nobody's business.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,12 +47,22 @@ pub enum GuardEv {
     Confirm,
     /// The key to talk with was pressed, or let go.
     Talk(bool),
+    /// It was not to talk: more keys followed, and it is a shortcut for the program in front.
+    NoTalk,
     /// The key of the session hotkey with the wrong modifiers: which are missing, which are too many.
     Miss { missing: u8, extra: u8 },
     /// The button that closes the text with this id was pressed. No takeover: the click never reaches another program.
     Close(String),
     /// The stop button beside our pointer was pressed. No takeover either.
     Halt,
+    /// No to a question.
+    Refuse,
+    /// The session is wanted, or not wanted any more, whether or not there is one.
+    Session(bool),
+    /// Something at the top of the screen was pressed that is no business of the work.
+    Front(Press),
+    /// Try once more what has failed.
+    Again,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,6 +86,8 @@ pub struct Core {
     /// The key that is held to talk, if there is one; and when it was last heard of while it is down.
     talk: Option<u16>,
     talking: Option<Instant>,
+    /// Or modifiers that are held together.
+    chord: Option<Chord>,
     /// Modifiers the executor has pressed and not let go yet.
     ours: u8,
     /// Buttons whose press was hidden, so the release has to be hidden too.
@@ -79,12 +96,50 @@ pub struct Core {
 
 impl Core {
     pub fn new(toggle: Combo, confirm: Combo, lease: Arc<Lease>, marks: Watch, stop: StopButton) -> Self {
-        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, ours: 0, hidden: 0 }
+        Self { toggle, confirm, lease, marks, stop, last_esc: None, swallowed: None, talk: None, talking: None, chord: None, ours: 0, hidden: 0 }
     }
 
-    /// The user holds this key to talk.
-    pub fn talking_with(self, talk: Option<Combo>) -> Self {
-        Self { talk: talk.and_then(|c| c.main()), ..self }
+    /// The user holds this to talk, see `keys::to_hold`.
+    pub fn talking_with(self, talk: Option<Hold>) -> Self {
+        match talk {
+            Some(Hold::Mods(m)) => Self { talk: None, chord: Some(Chord::new(m)), ..self },
+            Some(Hold::Key(k)) => Self { talk: Some(k), chord: None, ..self },
+            None => Self { talk: None, chord: None, ..self },
+        }
+    }
+
+    /// Where the right Alt is AltGr, Windows says before it that the left Ctrl went down or up as well. Without its Alt that must not be seen.
+    fn half_of_altgr(&self, vk: u16, scan: u32) -> bool {
+        self.talk == Some(RIGHT_ALT) && vk == 0xA2 && scan == 0x21D
+    }
+
+    /// One key event from Windows: what is to be said about it, whether other programs hear of it, and what they are told instead.
+    pub fn press(&mut self, (vk, scan): (u16, u32), down: bool, injected: bool, held: u8, now: Instant) -> (Vec<GuardEv>, bool, Vec<(u16, bool)>) {
+        if !injected && self.half_of_altgr(vk, scan) {
+            return (vec![], true, vec![]);
+        }
+        // Esc and the volume mean the same whatever is held to talk
+        let alone = vk == ESC || VOLUME.contains(&vk);
+        let (mut step, mut held) = (crate::chord::Step::default(), held);
+        if !injected && let Some(c) = &mut self.chord {
+            if modifier(vk) != 0 {
+                let s = c.modifier(vk, scan, down, held, now);
+                return (s.evs, s.hide, s.tell);
+            }
+            if down && !alone {
+                step = c.other(vk, now);
+                if !step.tell.is_empty() {
+                    held |= c.known();
+                }
+            }
+        }
+        let (ev, hide) = self.key(vk, down, injected, held, now);
+        // one of our own hotkeys: the others learn only of its modifiers
+        if hide {
+            step.tell.pop();
+        }
+        step.evs.extend(ev);
+        (step.evs, hide || step.hide, step.tell)
     }
 
     /// Returns (event, hide this key from other programs).
@@ -94,7 +149,7 @@ impl Core {
             self.ours = if down { self.ours | modifier(vk) } else { self.ours & !modifier(vk) };
         }
         // a modifier alone may be the start of one of our own hotkeys
-        if injected || modifier(vk) != 0 {
+        if injected || modifier(vk) != 0 && self.talk != Some(vk) {
             return (None, false);
         }
         // one whose release nobody saw
@@ -145,16 +200,33 @@ impl Core {
             return (twice.then_some(GuardEv::Stop), hide);
         }
         // volume and media keys have nothing to do with the screen
-        if (0xAD..=0xB7).contains(&vk) {
+        if VOLUME.contains(&vk) {
+            return (None, hide);
+        }
+        // what is typed for us is no takeover
+        if crate::type_box::is_open() {
             return (None, hide);
         }
         (Some(GuardEv::Takeover(Touch::Key)), hide)
+    }
+
+    /// What a press on the mouse means for the keys that are held: `mouse` says what it means for everything else.
+    fn clicked(&mut self, m: Mouse, injected: bool, now: Instant) -> Vec<GuardEv> {
+        match &mut self.chord {
+            Some(c) if !injected && matches!(m, Mouse::Button(_, true) | Mouse::Wheel) => c.clicked(now),
+            _ => vec![],
+        }
     }
 
     /// `at`: where the pointer is with this event.
     pub fn mouse(&mut self, m: Mouse, at: (i32, i32), injected: bool, now: Instant) -> (Option<GuardEv>, Verdict) {
         if injected {
             return (None, Verdict::default());
+        }
+        if let Mouse::Button(b @ 3.., down) = m && self.talk == Some(if b == 3 { MOUSE4 } else { MOUSE5 }) {
+            // whatever is held along with it, nobody else hears of this button
+            let was = if down { self.talking.replace(now) } else { self.talking.take() };
+            return ((down || was.is_some()).then_some(GuardEv::Talk(down)), Verdict { hide: down || was.is_some(), warp: None });
         }
         match m {
             Mouse::Move(dx, dy) => {
@@ -173,9 +245,19 @@ impl Core {
             Mouse::Button(b, true) => {
                 // while the pointer is on loan the user's mouse is where it was borrowed
                 let hand = self.lease.home().unwrap_or(at);
-                if b == 0 && self.stop.at(hand.0, hand.1) {
-                    self.hidden |= 1;
-                    return (Some(GuardEv::Halt), Verdict { hide: true, warp: None });
+                if b <= 1 && let Some(p) = self.stop.at(hand.0, hand.1) {
+                    if p == Press::Field {
+                        return (None, Verdict::default());
+                    }
+                    self.hidden |= 1 << b;
+                    let ev = match p {
+                        _ if b == 1 => GuardEv::Front(Press::Menu),
+                        Press::Stop => GuardEv::Halt,
+                        Press::Yes => GuardEv::Confirm,
+                        Press::No => GuardEv::Refuse,
+                        p => GuardEv::Front(p),
+                    };
+                    return (Some(ev), Verdict { hide: true, warp: None });
                 }
                 if b == 0 && self.lease.home().is_none()
                     && let Some(id) = self.marks.button_at(at.0, at.1)
@@ -213,19 +295,28 @@ unsafe extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
         let injected = k.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0;
         let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        let hide = STATE.with_borrow_mut(|s| {
-            let Some((core, sink)) = s else { return false };
-            let (ev, hide) = core.key(k.vkCode as u16, down, injected, held(), Instant::now());
-            if let Some(ev) = ev {
-                sink(ev);
-            }
-            hide
+        // what we say in the user's name was dealt with when they pressed it
+        let ours = injected && k.dwExtraInfo == crate::input::USERS;
+        let (hide, tell) = STATE.with_borrow_mut(|s| {
+            let (Some((core, sink)), false) = (s, ours) else { return (false, vec![]) };
+            let (evs, hide, tell) = core.press((k.vkCode as u16, k.scanCode), down, injected, held(), Instant::now());
+            evs.into_iter().for_each(sink);
+            (hide, tell)
         });
+        // outside the borrow above: this calls the hook again
+        if !tell.is_empty() {
+            crate::input::tell(&tell);
+        }
         if hide {
             return LRESULT(1);
         }
     }
     unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+/// The number of the button at the side: the back one comes first.
+fn side(m: &MSLLHOOKSTRUCT) -> u8 {
+    if m.mouseData >> 16 == 2 { 4 } else { 3 }
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -244,14 +335,16 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_RBUTTONUP => Some(Mouse::Button(1, false)),
             WM_MBUTTONDOWN => Some(Mouse::Button(2, true)),
             WM_MBUTTONUP => Some(Mouse::Button(2, false)),
-            WM_XBUTTONDOWN => Some(Mouse::Button(3, true)),
-            WM_XBUTTONUP => Some(Mouse::Button(3, false)),
+            WM_XBUTTONDOWN => Some(Mouse::Button(side(m), true)),
+            WM_XBUTTONUP => Some(Mouse::Button(side(m), false)),
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Some(Mouse::Wheel),
             _ => None,
         };
         let v = STATE.with_borrow_mut(|s| {
             let (Some((core, sink)), Some(ev)) = (s, ev) else { return Verdict::default() };
-            let (g, v) = core.mouse(ev, (m.pt.x, m.pt.y), injected, Instant::now());
+            let now = Instant::now();
+            core.clicked(ev, injected, now).into_iter().for_each(&mut *sink);
+            let (g, v) = core.mouse(ev, (m.pt.x, m.pt.y), injected, now);
             if let Some(g) = g {
                 sink(g);
             }
@@ -268,13 +361,22 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
+/// The hooks are there as long as this is.
+pub struct Hooks(u32);
+
+impl Drop for Hooks {
+    fn drop(&mut self) {
+        let _ = unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// Install the hooks on a dedicated thread. `generation` is bumped right inside the hook, so the executor stops without
 /// waiting for any other thread.
-pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send + 'static) -> Result<()> {
+pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send + 'static) -> Result<Hooks> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
         let sink = move |ev| {
-            if matches!(ev, GuardEv::Takeover(_) | GuardEv::Stop | GuardEv::Halt) {
+            if matches!(ev, GuardEv::Takeover(_) | GuardEv::Stop | GuardEv::Halt | GuardEv::Front(Press::Ball)) {
                 generation.fetch_add(1, Ordering::Relaxed);
             }
             on(ev)
@@ -283,10 +385,12 @@ pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send
         let module = GetModuleHandleW(None).ok().map(|m| m.into());
         let hooks = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), module, 0)
             .and_then(|k| Ok((k, SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0)?)));
-        let ok = hooks.is_ok();
-        let _ = tx.send(hooks.map(|_| ()).map_err(|e| anyhow!("无法安装键鼠钩子：{e}")));
+        let up = hooks.as_ref().ok().copied();
+        let _ = tx.send(hooks.map(|_| Hooks(GetCurrentThreadId())).map_err(|e| anyhow!("无法安装键鼠钩子：{e}")));
+        let Some((keys, mouse)) = up else { return };
         let mut msg = MSG::default();
-        while ok && GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        let _ = (UnhookWindowsHookEx(keys), UnhookWindowsHookEx(mouse));
     });
     rx.recv()?
 }
@@ -304,8 +408,10 @@ mod tests {
 
     impl Desk {
         fn key(&mut self, vk: u16, down: bool, injected: bool, now: Instant) -> (Option<GuardEv>, bool) {
-            if down { self.held |= modifier(vk) } else { self.held &= !modifier(vk) }
-            self.c.key(vk, down, injected, self.held, now)
+            let r = self.c.key(vk, down, injected, self.held, now);
+            // what is hidden never gets as far as the state of the keyboard
+            if down && !r.1 { self.held |= modifier(vk) } else { self.held &= !modifier(vk) }
+            r
         }
         fn mouse(&mut self, m: Mouse, injected: bool, now: Instant) -> (Option<GuardEv>, Verdict) {
             self.c.mouse(m, (0, 0), injected, now)
@@ -400,7 +506,7 @@ mod tests {
         let mut c = core();
         let (t, ms, f8) = (Instant::now(), Duration::from_millis, vk("f8").unwrap());
         assert_eq!(c.key(f8, true, false, t), (Some(GuardEv::Takeover(Touch::Key)), false), "nobody talks with it while Live listens");
-        c.c = c.c.talking_with(Some(Combo::parse("f8").unwrap()));
+        c.c = c.c.talking_with(vk("f8").map(Hold::Key));
         assert_eq!(c.key(f8, false, false, t), (None, false));
         assert_eq!(c.key(f8, true, false, t), (Some(GuardEv::Talk(true)), true));
         for n in 1..60 {
@@ -422,11 +528,60 @@ mod tests {
         assert_eq!(c.key(f8, false, true, t), (None, false), "the model lets go of its own");
     }
 
+    #[test]
+    fn a_key_at_the_right_or_a_side_button_can_be_held_as_well() {
+        let (mut c, t, s) = (core(), Instant::now(), Duration::from_millis);
+        for (key, left) in [(crate::keys::RIGHT_CTRL, 0xA2), (RIGHT_ALT, 0xA4)] {
+            c.c = c.c.talking_with(Some(Hold::Key(key)));
+            assert_eq!(c.key(key, true, false, t), (Some(GuardEv::Talk(true)), true));
+            assert_eq!(c.key(key, true, false, t + s(600)), (None, true));
+            assert_eq!(c.held, 0, "nobody else knows that it is down, so no letter becomes a shortcut");
+            assert_eq!(c.key(vk("a").unwrap(), true, true, t), (None, false), "the model types");
+            assert_eq!(c.key(key, false, false, t + s(900)), (Some(GuardEv::Talk(false)), true));
+            assert_eq!(c.key(left, true, false, t), (None, false), "the one at the left is what it always was");
+            c.key(left, false, false, t);
+            assert_eq!(c.c.half_of_altgr(0xA2, 0x21D), key == RIGHT_ALT);
+            assert!(!c.c.half_of_altgr(0xA2, 0x1D));
+        }
+        c.c = c.c.talking_with(Some(Hold::Key(MOUSE5)));
+        let hidden = |e| (Some(e), Verdict { hide: true, warp: None });
+        assert_eq!(c.mouse(Mouse::Button(4, true), false, t), hidden(GuardEv::Talk(true)));
+        assert_eq!(c.mouse(Mouse::Button(0, true), false, t).0, Some(GuardEv::Takeover(Touch::Button)));
+        c.c.lease.begin(|| (7, 7), Duration::from_secs(5));
+        assert_eq!(c.mouse(Mouse::Button(4, false), false, t), hidden(GuardEv::Talk(false)), "also while the pointer is on loan");
+        c.c.lease.end();
+        assert_eq!(c.mouse(Mouse::Button(4, false), false, t), (None, Verdict::default()));
+        assert_eq!(c.mouse(Mouse::Button(3, true), false, t), (Some(GuardEv::Takeover(Touch::Button)), Verdict::default()), "the other one");
+        assert_eq!(c.mouse(Mouse::Button(4, true), true, t), (None, Verdict::default()), "the model cannot talk for the user");
+    }
+
+    #[test]
+    fn modifiers_together_can_be_held_to_talk() {
+        let (mut c, t, f9) = (core().c.talking_with(crate::keys::to_hold("ctrl+alt")), Instant::now(), vk("f9").unwrap());
+        assert_eq!(c.press((0xA2, 0), true, false, 0, t), (vec![], false, vec![]));
+        assert_eq!(c.press((0xA4, 0), true, false, 1, t), (vec![GuardEv::Talk(true)], true, vec![(0xA2, false)]));
+        assert_eq!(c.press((vk("a").unwrap(), 0), true, true, 0, t), (vec![], false, vec![]), "the model types");
+        assert_eq!(c.press((ESC, 0), true, false, 0, t), (vec![], false, vec![]), "a plain Esc, and the user goes on talking");
+        assert_eq!(c.press((0xAF, 0), true, false, 0, t), (vec![], false, vec![]));
+        // the hotkey for the session begins with the same two
+        assert_eq!(c.press((0xA0, 0), true, false, 0, t), (vec![GuardEv::NoTalk], true, vec![(0xA2, true), (0xA4, true), (0xA0, true)]));
+        assert_eq!(c.press((f9, 0), true, false, 7, t), (vec![GuardEv::Toggle], true, vec![]));
+        for k in [f9, 0xA0, 0xA4, 0xA2] {
+            c.press((k, 0), false, false, 7, t);
+        }
+        // a shortcut of another program: it is one, and it takes over
+        c.press((0xA2, 0), true, false, 0, t);
+        c.press((0xA4, 0), true, false, 1, t);
+        let a = vk("a").unwrap();
+        assert_eq!(c.press((a, 0), true, false, 0, t), (vec![GuardEv::NoTalk, GuardEv::Takeover(Touch::Key)], true, vec![(0xA2, true), (0xA4, true), (a, true)]));
+        assert_eq!(c.press((a, 0), false, false, 3, t), (vec![], false, vec![]));
+    }
+
     /// The executor goes on while the user talks, so the key may go down in the very moment in which they press Ctrl+C.
     #[test]
     fn a_shortcut_of_our_own_does_not_get_in_the_way_of_talking() {
         let (mut c, t, f8, ctrl) = (core(), Instant::now(), vk("f8").unwrap(), 0xA2);
-        c.c = c.c.talking_with(Some(Combo::parse("f8").unwrap()));
+        c.c = c.c.talking_with(vk("f8").map(Hold::Key));
         c.key(ctrl, true, true, t);
         assert_eq!(c.key(f8, true, false, t), (Some(GuardEv::Talk(true)), true));
         c.key(vk("c").unwrap(), true, true, t);

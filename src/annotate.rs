@@ -17,9 +17,9 @@ pub type Rf = [f32; 4];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
-/// The same violet as the second pointer.
 pub const INK: Rgb = Rgb(124, 92, 255);
-pub const PLATE: Rgb = Rgb(36, 32, 56);
+/// Behind words: as dark as our pointer.
+pub const PLATE: Rgb = Rgb(34, 37, 45);
 const WHITE: Rgb = Rgb(255, 255, 255);
 const BLACK: Rgb = Rgb(20, 20, 24);
 
@@ -257,6 +257,12 @@ pub struct Mark {
     /// What could be read when the text last changed, at `typed_at`: the part that differs is wiped, then the new part is written.
     was: String,
     typed_at: Instant,
+    /// How it is being written: at this moment so many letters were there, and so many come each second.
+    run: (Instant, f32, f32),
+    /// There is more of the text to come.
+    more: bool,
+    /// Since when all of it is known.
+    whole: Instant,
     slide: Option<Slide>,
     gone: Option<Instant>,
     how: How,
@@ -269,15 +275,21 @@ pub enum Draw {
     Fill { rect: Rf, ellipse: bool, color: Rgb, alpha: f32 },
     Stroke { points: Vec<P>, width: f32, color: Rgb, alpha: f32 },
     Text { area: Rf, text: String, font: f32, pad: P, center: bool, color: Rgb, plate: Option<Rgb>, alpha: f32 },
+    /// A text that is being written. Of its letters `shown` have begun to appear, each takes `soft` letters' time for that, and behind the last
+    /// one is a dot so large (0 to 1) as long as more is to come.
+    Writing { area: Rf, text: String, font: f32, pad: P, color: Rgb, plate: Option<Rgb>, alpha: f32, shown: f32, soft: f32, dot: f32 },
 }
 
 const ERASE: Duration = Duration::from_millis(300);
 const FADE: Duration = Duration::from_millis(700);
 /// Pen speed in pixels per second at 100 %.
 const PEN: f32 = 1700.0;
-const LETTERS_PER_S: f32 = 36.0;
+const LETTERS_PER_S: f32 = 60.0;
+/// So long one letter takes to appear, and the dot behind the last one to go.
+const APPEARS: f32 = 0.12;
+const DOT_GOES: f32 = 0.18;
 /// Long text is written faster rather than taking long.
-const MAX_WRITE: f32 = 1.2;
+const MAX_WRITE: f32 = 1.0;
 /// Letters are wiped faster than they are written.
 const WIPED_PER_S: f32 = 90.0;
 const MAX_WIPE: f32 = 0.35;
@@ -380,6 +392,11 @@ fn kept(old: &str, new: &str) -> (usize, usize) {
     (head, tail)
 }
 
+/// Letters per second, if so many are to be written.
+fn speed(letters: f32) -> f32 {
+    LETTERS_PER_S.max(letters / MAX_WRITE)
+}
+
 /// The first `n` characters of a piece between lines that stay; a line break at its end is always there, so those lines keep their place.
 fn part(piece: &[char], n: usize) -> String {
     match piece.split_last() {
@@ -418,6 +435,9 @@ impl Mark {
             pen0: 0.0,
             was: String::new(),
             typed_at: now,
+            run: (now, 0.0, LETTERS_PER_S),
+            more: false,
+            whole: now,
             slide: None,
             gone: None,
             how: How::Faded,
@@ -427,6 +447,7 @@ impl Mark {
             // first the shape, then the words in it
             m.typed_at = now + m.duration();
         }
+        m.begin();
         m
     }
 
@@ -595,33 +616,50 @@ impl Mark {
         self.pen0 + t * (all - self.pen0)
     }
 
-    /// Seconds for wiping what no longer fits, letters per second for the rest, and how many letters that is.
-    fn pace(&self) -> (f32, f32, usize) {
+    /// Seconds for wiping what no longer fits, and how many letters have to be written then.
+    fn pace(&self) -> (f32, usize) {
         let (head, tail) = kept(&self.was, &self.text);
         let (old, new) = (self.was.chars().count() - head - tail, self.text.chars().count() - head - tail);
-        ((old as f32 / WIPED_PER_S).min(MAX_WIPE), LETTERS_PER_S.max(new as f32 / MAX_WRITE), new)
+        ((old as f32 / WIPED_PER_S).min(MAX_WIPE), new)
+    }
+
+    /// The text is a different one from `typed_at` on.
+    fn begin(&mut self) {
+        let (wiping, letters) = self.pace();
+        self.run = (self.typed_at + Duration::from_secs_f32(wiping), 0.0, speed(letters as f32));
+    }
+
+    /// So many letters have been written, or would have been if there were more.
+    fn written(&self, now: Instant) -> f32 {
+        self.run.1 + now.saturating_duration_since(self.run.0).as_secs_f32() * self.run.2
     }
 
     /// The text that can be read at `now`.
     pub fn visible(&self, now: Instant) -> String {
         let (old, new): (Vec<char>, Vec<char>) = (self.was.chars().collect(), self.text.chars().collect());
         let (head, tail) = kept(&self.was, &self.text);
-        let (wiping, rate, _) = self.pace();
+        let (wiping, _) = self.pace();
         let t = now.saturating_duration_since(self.typed_at).as_secs_f32();
         let middle = if t < wiping {
             let piece = &old[head..old.len() - tail];
             part(piece, piece.len() - (t / wiping * piece.len() as f32) as usize)
         } else {
-            part(&new[head..new.len() - tail], ((t - wiping) * rate) as usize)
+            part(&new[head..new.len() - tail], self.written(now) as usize)
         };
         new[..head].iter().collect::<String>() + &middle + &new[new.len() - tail..].iter().collect::<String>()
     }
 
     /// When the last letter is written, the last line drawn and the mark in its place.
     fn finished_at(&self) -> Instant {
-        let (wiping, rate, letters) = self.pace();
-        let written = (self.born + self.duration()).max(self.typed_at + Duration::from_secs_f32(wiping + letters as f32 / rate));
+        let left = self.pace().1 as f32 - self.run.1;
+        let written = (self.born + self.duration()).max(self.run.0 + Duration::from_secs_f32(left.max(0.0) / self.run.2));
         self.slide.as_ref().map_or(written, |s| written.max(s.end))
+    }
+
+    /// When its last letter is there completely, and the dot behind it gone.
+    fn appears_until(&self) -> Instant {
+        let end = self.finished_at();
+        if self.is_text() { (end + Duration::from_secs_f32(APPEARS)).max(end.max(self.whole) + Duration::from_secs_f32(DOT_GOES)) } else { end }
     }
 
     /// Decide when it goes, counted from when it is finished.
@@ -639,10 +677,18 @@ impl Mark {
         if self.text == new {
             return false;
         }
-        if !(self.finished_at() > now && new.starts_with(self.text.as_str())) {
+        // the letters that are on their way appear as they would have, whatever comes behind them
+        let goes_on = new.starts_with(self.text.as_str()) && self.appears_until() > now;
+        let (from, done) = (self.run.0.max(now), self.written(now).min(self.pace().1 as f32));
+        if !goes_on {
             (self.was, self.typed_at) = (self.visible(now), now);
         }
         self.text = new.to_string();
+        if goes_on {
+            self.run = (from, done, speed(self.pace().1 as f32 - done));
+        } else {
+            self.begin();
+        }
         true
     }
 
@@ -650,13 +696,14 @@ impl Mark {
     fn text_area(&self, now: Instant, m: &dyn Measure) -> Option<(Rf, f32, P)> {
         let s = self.scale();
         let mut font = FONT * s * self.size;
-        let old = now.saturating_duration_since(self.typed_at).as_secs_f32() < self.pace().0;
+        let old = now < self.run.0 && !self.was.is_empty();
         // while the old words are being wiped they still need their room
         let measure = |font: f32, max_w: f32| {
             let (a, b) = (m.text(&self.text, font, max_w), if old { m.text(&self.was, font, max_w) } else { (0.0, 0.0) });
             (a.0.max(b.0), a.1.max(b.1))
         };
-        let pad = (12.0 * s * self.size.max(1.0), 8.0 * s * self.size.max(1.0));
+        // at the sides there is room for the dot
+        let pad = (15.0 * s * self.size.max(1.0), 8.0 * s * self.size.max(1.0));
         if let Shape::Text(at) = self.shape {
             let (tw, th) = measure(font, TEXT_W * s * self.size.max(1.0));
             // far enough from the edge of the screen for the closing button on the corner
@@ -702,7 +749,7 @@ impl Mark {
 
     /// Still drawing, writing, moving or fading.
     fn busy(&self, now: Instant) -> bool {
-        now < self.finished_at() || !self.live(now)
+        now < self.appears_until() || !self.live(now)
     }
 
     /// What hides the screen below: a text or a filled shape.
@@ -767,6 +814,15 @@ impl Mark {
                 (false, Some(p)) => letters_on(p),
                 _ => self.color,
             };
+            let (head, tail) = kept(&self.was, &self.text);
+            if self.is_text() && tail == 0 && now >= self.run.0 && (self.more || now < self.appears_until()) {
+                let (soft, end) = (APPEARS * self.run.2, self.finished_at().max(self.whole));
+                let dot = if self.more { 1.0 } else { 1.0 - now.saturating_duration_since(end).as_secs_f32() / DOT_GOES };
+                // letters that were there before count as well
+                let shown = head as f32 + self.written(now).min(self.pace().1 as f32 + soft);
+                out.push(Draw::Writing { area, text: self.text.clone(), font, pad, color, plate, alpha, shown, soft, dot: dot.clamp(0.0, 1.0) });
+                return;
+            }
             out.push(Draw::Text { area, text, font, pad, center: filled, color, plate, alpha });
         }
     }
@@ -916,6 +972,10 @@ impl Scene {
             (o.color, o.plate, o.size, o.stay, o.answer) = looks(&m);
             o.with = m.with;
             let changed = o.write(&m.text, now) || restyled;
+            if o.more && !m.more {
+                o.whole = now;
+            }
+            o.more = m.more;
             if changed {
                 o.schedule();
             }
@@ -1493,7 +1553,8 @@ impl Watch {
 }
 
 pub enum Cmd {
-    Put { id: String, shape: Shape, text: String, look: Look, stay: Stay, answer: bool, with: Option<String>, place: Place },
+    /// `more`: the text is still arriving.
+    Put { id: String, shape: Shape, text: String, more: bool, look: Look, stay: Stay, answer: bool, with: Option<String>, place: Place },
     Line { id: String, n: usize, text: String },
     Restyle { which: Which, look: Look },
     /// Our pointer carries the mark until its top left corner is here.
@@ -1518,9 +1579,9 @@ const FRAME: Duration = Duration::from_millis(16);
 /// `tip`: where our pointer is.
 pub fn apply(sc: &mut Scene, c: Cmd, tip: Option<P>, now: Instant, m: &dyn Measure) -> Effect {
     match c {
-        Cmd::Put { id, shape, text, look, stay, answer, with, place } => {
+        Cmd::Put { id, shape, text, more, look, stay, answer, with, place } => {
             let mut k = Mark::new(&id, shape, &text, look, place, now);
-            (k.stay, k.answer, k.with) = (stay, answer, with);
+            (k.stay, k.answer, k.with, k.more) = (stay, answer, with, more);
             sc.put(k, now)
         }
         Cmd::Line { id, n, text } => sc.set_line(&id, n, &text, now),
@@ -1679,7 +1740,7 @@ pub mod tests {
 
     /// A command for a text, as an answer of the model would lead to.
     pub fn text(id: &str, at: P, text: &str) -> Cmd {
-        Cmd::Put { id: id.into(), shape: Shape::Text(at), text: text.into(), look: Look::default(), stay: Stay::Keep, answer: false, with: None, place: SCREEN }
+        Cmd::Put { id: id.into(), shape: Shape::Text(at), text: text.into(), more: false, look: Look::default(), stay: Stay::Keep, answer: false, with: None, place: SCREEN }
     }
 
     fn mark(id: &str, s: Shape, text: &str, now: Instant) -> Mark {
@@ -1822,7 +1883,7 @@ pub mod tests {
         for (ms, t) in [(10, "飞白 L"), (20, "飞白 Lite"), (30, "飞白 Lite 最便宜")] {
             put(&mut sc, "r", at.clone(), t, now + MS(ms));
         }
-        assert_eq!(read(&mut sc, "r", now + MS(100)), "飞白 ", "36 letters a second from the first word on");
+        assert_eq!(read(&mut sc, "r", now + MS(75)), "飞白 L", "60 letters a second from the first word on");
         assert_eq!(read(&mut sc, "r", now + MS(2000)), "飞白 Lite 最便宜");
         // very long text does not take forever
         put(&mut sc, "long", at, &"很".repeat(200), now);

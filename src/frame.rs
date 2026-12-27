@@ -1,4 +1,5 @@
 //! The latest picture of the screen, plus "did it change / has it settled" tests. Nothing here leaves the machine.
+use crate::replay::{Look, Replay};
 use anyhow::Result;
 use fast_image_resize::{PixelType, ResizeOptions, Resizer, images::Image, images::ImageRef};
 use std::collections::VecDeque;
@@ -11,7 +12,7 @@ pub const FULL: u32 = 1080;
 const SCREEN_CHANGED: f64 = 0.0005;
 const REGION_CHANGED: f64 = 0.15;
 /// Side of the squares in which motion is tracked.
-const TILE: usize = 64;
+pub const TILE: usize = 64;
 /// How far back the store remembers what moved.
 const MEMORY: Duration = Duration::from_secs(10);
 /// How long to look at a display that just came into view before calling the screen settled.
@@ -118,7 +119,7 @@ impl Ours {
     }
 }
 
-fn differs(p: &[u8; 4], q: &[u8; 4]) -> bool {
+pub fn differs(p: &[u8; 4], q: &[u8; 4]) -> bool {
     p[0].abs_diff(q[0]) > 24 || p[1].abs_diff(q[1]) > 24 || p[2].abs_diff(q[2]) > 24
 }
 
@@ -127,6 +128,17 @@ pub fn encode(px: &[u8], (w, h): (u32, u32), quality: u8) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(400_000);
     jpeg_encoder::Encoder::new(&mut out, quality).encode(px, w as u16, h as u16, jpeg_encoder::ColorType::Bgra)?;
     Ok(out)
+}
+
+/// The same picture in another size.
+pub fn resized(px: &[u8], from: (u32, u32), to: (u32, u32)) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if from == to {
+        return Ok(px.into());
+    }
+    let src = ImageRef::new(from.0, from.1, px, PixelType::U8x4)?;
+    let mut dst = Image::new(to.0, to.1, PixelType::U8x4);
+    Resizer::new().resize(&src, &mut dst, &ResizeOptions::new().use_alpha(false))?;
+    Ok(dst.into_vec().into())
 }
 
 impl Frame {
@@ -256,13 +268,7 @@ impl Frame {
     }
 
     fn in_size(&self, (w, h): (u32, u32)) -> Result<std::borrow::Cow<'_, [u8]>> {
-        if (w, h) == (self.w, self.h) {
-            return Ok(self.bgra[..].into());
-        }
-        let src = ImageRef::new(self.w, self.h, &self.bgra, PixelType::U8x4)?;
-        let mut dst = Image::new(w, h, PixelType::U8x4);
-        Resizer::new().resize(&src, &mut dst, &ResizeOptions::new().use_alpha(false))?;
-        Ok(dst.into_vec().into())
+        resized(&self.bgra, (self.w, self.h), (w, h))
     }
 
     /// Fit into this height and encode as JPEG. Returns the bytes and the size.
@@ -317,12 +323,14 @@ struct Inner {
 pub struct FrameStore {
     inner: Mutex<Inner>,
     ours: Mutex<Ours>,
+    /// What places looked like during the last seconds, if anybody wants to know. Always locked before `inner`.
+    replay: Mutex<Option<Replay>>,
     cv: Condvar,
 }
 
 impl Default for FrameStore {
     fn default() -> Self {
-        Self { inner: Mutex::new(Inner { frame: None, history: VecDeque::new() }), ours: Mutex::default(), cv: Condvar::new() }
+        Self { inner: Mutex::new(Inner { frame: None, history: VecDeque::new() }), ours: Mutex::default(), replay: Mutex::default(), cv: Condvar::new() }
     }
 }
 
@@ -399,6 +407,17 @@ fn restless_since(history: &VecDeque<(Instant, Moved)>, since: Instant, now: Ins
 }
 
 impl Inner {
+    /// Squares that moved all the time just before this moment, as a video does. Messages that follow each other quickly do not.
+    fn streaming(&self, at: Instant) -> Vec<bool> {
+        const OFTEN: usize = 8;
+        let mut times: Vec<usize> = vec![];
+        for m in self.history.iter().filter(|(t, _)| *t <= at && at - *t <= Duration::from_millis(800)).filter_map(|(_, m)| m.as_ref()) {
+            times.resize(m.len().max(times.len()), 0);
+            times.iter_mut().zip(m).for_each(|(n, &m)| *n += (m > 0) as usize);
+        }
+        times.into_iter().map(|n| n >= OFTEN).collect()
+    }
+
     fn calm(&self, at: Instant) -> Calm {
         let Some(f) = &self.frame else { return Calm { restless: vec![], threshold: 0, blind: false } };
         let (tw, th) = f.tiles();
@@ -485,6 +504,30 @@ impl FrameStore {
         after.diff(before, r, mask.as_ref()) > 0.02
     }
 
+    /// From now on it is remembered what every place looks like.
+    pub fn film(&self) {
+        self.replay.lock().unwrap().get_or_insert_default();
+    }
+
+    /// How a part of the screen has looked since then: the newest picture, and the looks, oldest first. None: nobody films.
+    pub fn looks(&self, area: impl Fn(&Frame) -> [u32; 4], since: Instant) -> Option<Vec<Look>> {
+        let r = self.replay.lock().unwrap();
+        let f = self.latest()?;
+        Some(r.as_ref()?.looks(&f, area(&f), since, Instant::now()))
+    }
+
+    /// Where in this part of the screen something came and went since then, see `Replay::passing`, and since when that is known. What moves by
+    /// itself does not count.
+    pub fn passing(&self, area: [u32; 4], since: Instant, all: bool) -> Option<(Vec<[u32; 4]>, Instant)> {
+        let streams = {
+            let i = self.inner.lock().unwrap();
+            [i.streaming(since), i.streaming(Instant::now())]
+        };
+        let r = self.replay.lock().unwrap();
+        let (r, f) = (r.as_ref()?, self.latest()?);
+        Some((r.passing(&f, area, since, all, |k| streams.iter().any(|s| s.get(k) == Some(&true))), r.reaches(since)))
+    }
+
     pub fn push(&self, f: Frame) {
         let old = self.latest();
         let moved = old.as_ref().map(|o| self.tile_diff(o, &f));
@@ -493,8 +536,16 @@ impl FrameStore {
             _ => true,
         };
         let now = Instant::now();
+        // held until the new picture is in its place, so that the two always belong together
+        let mut replay = self.replay.lock().unwrap();
+        match (replay.as_mut(), &old, &moved) {
+            (Some(r), Some(o), Some(Some(t))) if t.iter().any(|&n| n > 0) => r.note(o, t.iter().enumerate().filter(|(_, n)| **n > 0).map(|(k, _)| k), now),
+            (Some(r), _, Some(None)) => r.clear(now),
+            _ => {}
+        }
         let mut i = self.inner.lock().unwrap();
         i.frame = Some(Arc::new(f));
+        drop(replay);
         match moved {
             Some(Some(t)) if t.iter().all(|&n| n == 0) => {}
             Some(m) => i.history.push_back((now, m)),
@@ -553,6 +604,42 @@ impl FrameStore {
     pub fn differs(&self, before: &Frame, after: &Frame, at: Instant) -> bool {
         let c = self.calm(at);
         c.blind || c.moved(&self.tile_diff(before, after))
+    }
+
+    /// Whether the screen looks different from `before` and has stood still like that for `rest`. What moved all by itself before that and
+    /// still does (a wallpaper) may go on, but something that moved and has stopped counts: that is how a progress bar ends. As long as it
+    /// is on its way, the part it has left behind stands still as well, so what touches something moving is not over yet.
+    pub fn came_to_rest(&self, before: &Frame, rest: Duration, now: Instant) -> bool {
+        let (after, threshold, mut going) = {
+            let i = self.inner.lock().unwrap();
+            let Some(f) = i.frame.clone() else { return false };
+            let calm = i.calm(now - rest);
+            let mut going = vec![false; f.tiles().0 * f.tiles().1];
+            for (_, m) in i.history.iter().rev().take_while(|(t, _)| now.saturating_duration_since(*t) < rest) {
+                if calm.moved(m) {
+                    return false;
+                }
+                for (g, &n) in going.iter_mut().zip(m.iter().flatten()) {
+                    *g |= n > 0;
+                }
+            }
+            (f, calm.threshold, going)
+        };
+        let Some(changed) = self.tile_diff(before, &after) else { return true };
+        let (tw, th) = after.tiles();
+        let mut edge: Vec<usize> = (0..going.len()).filter(|&k| going[k]).collect();
+        while let Some(k) = edge.pop() {
+            for y in (k / tw).saturating_sub(1)..=(k / tw + 1).min(th - 1) {
+                for n in (k % tw).saturating_sub(1)..=(k % tw + 1).min(tw - 1) {
+                    let n = y * tw + n;
+                    if !going[n] && changed[n] > 0 {
+                        going[n] = true;
+                        edge.push(n);
+                    }
+                }
+            }
+        }
+        changed.iter().zip(&going).filter(|(_, g)| !**g).map(|(&n, _)| n as u32).sum::<u32>() > threshold
     }
 
     /// Block until the screen reacts to something done at `since` and is quiet again. Motion that was going on
@@ -651,6 +738,87 @@ pub mod tests {
         // marks on another display have nothing to do with this one
         st.set_ours(&[Rect { x0: 900, y0: 0, x1: 1000, y1: 50 }, Rect { x0: -500, y0: -90, x1: -1, y1: 5000 }]);
         assert!(st.ours.lock().unwrap().mask(&later(1), &later(1)).is_none());
+    }
+
+    /// The picture comes at this moment.
+    fn push_at(st: &FrameStore, f: Frame, at: Instant) {
+        let n = st.inner.lock().unwrap().history.len();
+        st.push(f);
+        // a picture like the last one is no motion
+        if let Some(h) = st.inner.lock().unwrap().history.get_mut(n) {
+            h.0 = at;
+        }
+    }
+
+    #[test]
+    fn a_progress_bar_is_over_when_it_stands_still_not_while_it_runs() {
+        let ms = Duration::from_millis;
+        let rest = ms(1500);
+        for wallpaper in [false, true] {
+            let (st, t0) = (FrameStore::default(), Instant::now());
+            let screen = |n: i32| {
+                let mut f = flat(1920, 1080, 200);
+                paint(&mut f, Rect { x0: 600, y0: 500, x1: 600 + n.min(80) * 8, y1: 516 }, 40);
+                if wallpaper {
+                    paint(&mut f, Rect { x0: 1500, y0: 800, x1: 1800, y1: 1000 }, if n % 2 == 0 { 90 } else { 160 });
+                }
+                f
+            };
+            st.push(screen(0));
+            let seen = st.latest().unwrap();
+            for n in 1..=80 {
+                let now = t0 + ms(100) * n as u32;
+                push_at(&st, screen(n), now);
+                assert!(!st.came_to_rest(&seen, rest, now + ms(20)), "{n}: what it has left behind stands still, but it is on its way");
+            }
+            // from now on only the wallpaper moves, if there is one
+            for n in 81..=100 {
+                push_at(&st, screen(n), t0 + ms(100) * n as u32);
+            }
+            assert!(st.came_to_rest(&seen, rest, t0 + ms(10_020)), "wallpaper: {wallpaper}");
+            let done = st.latest().unwrap();
+            assert!(!st.came_to_rest(&done, rest, t0 + ms(10_020)), "whoever has seen it like that already learns nothing new");
+        }
+    }
+
+    /// Four messages in one place, each for a moment, beside a video.
+    #[test]
+    fn messages_that_follow_each_other_are_no_video() {
+        let (s, t0) = (FrameStore::default(), Instant::now());
+        s.film();
+        let draw = |ms: u64| {
+            let mut f = flat(1280, 960, 200);
+            paint(&mut f, Rect { x0: 0, y0: 0, x1: 300, y1: 200 }, (ms / 40 * 60 % 250) as u8);
+            if ms >= 900 {
+                paint(&mut f, Rect { x0: 800, y0: 700, x1: 1100, y1: 800 }, [30, 100, 160, 60][((ms - 900) / 320).min(3) as usize]);
+            }
+            f
+        };
+        while t0.elapsed() < Duration::from_millis(2100) {
+            s.push(draw(t0.elapsed().as_millis() as u64));
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        let (found, _) = s.passing([0, 0, 1280, 960], t0 + Duration::from_millis(850), false).unwrap();
+        assert_eq!(found, [[768, 640, 1152, 832]]);
+    }
+
+    #[test]
+    fn a_number_that_moves_on_now_and_then_is_over_only_after_a_longer_rest() {
+        let (st, t0, ms) = (FrameStore::default(), Instant::now(), Duration::from_millis);
+        let screen = |n: u8| {
+            let mut f = flat(1920, 1080, 200);
+            paint(&mut f, Rect { x0: 900, y0: 500, x1: 1100, y1: 560 }, 10 + n * 40);
+            f
+        };
+        st.push(screen(0));
+        let seen = st.latest().unwrap();
+        push_at(&st, screen(1), t0 + ms(1000));
+        push_at(&st, screen(2), t0 + ms(5000));
+        let at = |rest: u64, now: u64| st.came_to_rest(&seen, ms(rest), t0 + ms(now));
+        assert!(!at(1500, 6400) && at(1500, 6600) && at(3000, 8100));
+        push_at(&st, screen(3), t0 + ms(9000));
+        assert!(!at(6000, 11_500) && at(6000, 15_100));
+        assert!(!FrameStore::default().came_to_rest(&seen, ms(1500), t0), "without a picture there is nothing to say");
     }
 
     #[test]

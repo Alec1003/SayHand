@@ -21,6 +21,8 @@ const REGION: (i32, i32) = (60, 40);
 /// How long a button stays down, and how long the pointer stays afterwards: some programs ask where the pointer is
 /// only when they handle the click, context menus above all.
 const HOLD: u64 = 18;
+/// The same for a key.
+const KEY: u64 = 30;
 const STAY: u64 = 20;
 const STAY_MENU: u64 = 40;
 const NOTCH: u64 = 10;
@@ -33,10 +35,15 @@ const APPEARS: Duration = Duration::from_millis(if cfg!(test) { 800 } else { 500
 
 /// Something is dragged at so many pixels a second, or programs miss where it went, and no way takes less or more than this.
 const DRAGGING: f64 = 2200.0;
+/// The same for somebody who wants to watch.
+const DRAGGING_SLOWLY: f64 = 900.0;
 const DRAG: [f64; 2] = [0.12, 3.0];
 /// A button is down for so long before it is moved, and has come to rest for so long before it is let go.
 const TAKE: Duration = Duration::from_millis(60);
 const DROP: Duration = Duration::from_millis(80);
+/// The pen rests so long where a line turns sharply: a program that is slow to paint only asks now and then where the pointer is, and
+/// would cut the corner off.
+const CORNER: Duration = Duration::from_millis(25);
 /// How often what is held down is looked after.
 const BEAT: Duration = Duration::from_millis(10);
 /// Nobody holds anything for so long without a further step: something has gone wrong.
@@ -110,6 +117,9 @@ impl Next {
     const PAUSE: u8 = 3;
     const WAIT: u8 = 4;
     const NONE_COMES: u8 = 5;
+    /// Besides, for a line that is being drawn: the pointer only moves on, or a mouse button goes down.
+    const MOVES: u8 = 16;
+    const GRABS: u8 = 32;
 
     /// `again`: at a place that was pressed before in this answer.
     pub fn set(&self, a: Option<&Action>, again: bool) {
@@ -119,7 +129,12 @@ impl Next {
             a if a.point().is_some() && !again => Self::POINTER,
             _ => Self::KEYS,
         });
-        self.0.store(v, Ordering::Relaxed);
+        let more = match a {
+            Some(Action::Move { .. }) => Self::MOVES,
+            Some(Action::Hold { keys }) if keys.trim().starts_with("mouse_") => Self::GRABS,
+            _ => 0,
+        };
+        self.0.store(v | more, Ordering::Relaxed);
     }
     /// The answer is complete, and the step being done is its last one.
     pub fn none_comes(&self) {
@@ -129,7 +144,10 @@ impl Next {
         self.0.load(Ordering::Relaxed) == Self::NONE_COMES
     }
     fn get(&self) -> u8 {
-        Some(self.0.load(Ordering::Relaxed)).filter(|&v| v != Self::NONE_COMES).unwrap_or(0)
+        Some(self.0.load(Ordering::Relaxed) & !(Self::MOVES | Self::GRABS)).filter(|&v| v != Self::NONE_COMES).unwrap_or(0)
+    }
+    fn is(&self, what: u8) -> bool {
+        self.0.load(Ordering::Relaxed) & what != 0
     }
 }
 
@@ -169,6 +187,12 @@ pub struct Grip {
     button: Option<Button>,
     /// Where the user's own pointer was when the button went down.
     home: Point,
+    /// How often it was moved since then. Something carried from one place to another is moved once, a line that is drawn again and again.
+    moves: u32,
+    /// Which way it went the last time.
+    way: (f64, f64),
+    /// The last thing done with a button was such a line, and since then the pointer has at most been moved.
+    drew: bool,
     /// The end of the newest step.
     used: Option<Instant>,
     repeats: Option<(u16, Instant)>,
@@ -210,6 +234,8 @@ pub struct Executor {
     pub store: Arc<FrameStore>,
     pub speed: Speed,
     pub settle: Settle,
+    /// The least time for a piece of a line that is being drawn.
+    pub stroke: Duration,
     /// Bumped by anything that invalidates what is being done; every loop here watches it.
     pub generation: Arc<AtomicU64>,
     /// Combinations the model must never press: our own hotkeys.
@@ -228,17 +254,22 @@ pub struct Executor {
     pub grip: Grip,
     /// Typing into the search of the start menu, which begins to search while it is still opening.
     pub search: bool,
+    /// Whoever asks about the picture after a wait asks again as soon as something new is there, so nobody has to be patient here.
+    pub eager: bool,
 }
 
+/// How long our own pointer takes for its way: ms for any way, more for each 1000 px, and at most.
+pub type Pace = [f64; 3];
+pub const SLOW: Pace = [260.0, 620.0, 1000.0];
+pub const FAST: Pace = [90.0, 170.0, 380.0];
+/// With `Speed::Fast`, from one step of an answer to the next: there the eye follows anyway.
+pub const IN_A_ROW: Pace = [30.0, 60.0, 130.0];
+
 /// Points of a slightly curved path with a smooth start and stop.
-pub fn path(from: (i32, i32), to: (i32, i32), speed: Speed) -> (Vec<(i32, i32)>, Duration) {
+pub fn path(from: (i32, i32), to: (i32, i32), pace: Pace) -> (Vec<(i32, i32)>, Duration) {
     let (dx, dy) = ((to.0 - from.0) as f64, (to.1 - from.1) as f64);
     let dist = dx.hypot(dy);
-    let (base, per_1000px, max) = match speed {
-        Speed::Deliberate => (260.0, 620.0, 1000.0),
-        Speed::Balanced => (90.0, 170.0, 380.0),
-        Speed::Fast => (30.0, 60.0, 130.0),
-    };
+    let [base, per_1000px, max] = pace;
     if dist < 1.0 {
         return (vec![], Duration::ZERO);
     }
@@ -305,6 +336,7 @@ impl Executor {
                         self.drop_everything(BROKEN_OFF, &on);
                     }
                     self.grip.gen_ = gen_;
+                    self.grip.drew &= follows && matches!(action, Action::Move { .. });
                     let kind = match self.act(gen_, &action, &basis, &mut started) {
                         Ok(changed) => Kind::Done { changed },
                         Err(k) => k,
@@ -425,21 +457,44 @@ impl Executor {
         self.grip.home = self.lease.home().unwrap_or_default();
         self.last_press = Instant::now();
         self.tip.press();
-        self.grip.button = Some(b);
+        (self.grip.button, self.grip.moves, self.grip.way) = (Some(b), 0, (0.0, 0.0));
         Self::sent(self.body.button(b, true))?;
         self.pass(gen_, Instant::now() + TAKE)
+    }
+
+    /// In the middle of a line: this is not the first piece of it, and one more comes.
+    fn drawing(&self) -> bool {
+        self.speed == Speed::Fast && self.grip.button.is_some() && self.grip.moves > 1 && self.next.is(Next::MOVES)
+    }
+
+    /// The step just done and the next one belong to a drawing: nobody has to look what the screen makes of it in between.
+    fn draws_on(&self, a: &Action) -> bool {
+        match a {
+            Action::Move { .. } => self.drawing() || self.grip.drew && self.next.is(Next::GRABS),
+            Action::Release => self.grip.drew && self.next.is(Next::MOVES),
+            _ => false,
+        }
     }
 
     /// Move with a button down: the real pointer goes all the way.
     fn carry(&mut self, gen_: u64, to: Point) -> Result<(), Kind> {
         let from = self.tip.last().unwrap_or(to);
         let (dx, dy) = ((to.0 - from.0) as f64, (to.1 - from.1) as f64);
-        let dur = Duration::from_secs_f64((dx.hypot(dy) / DRAGGING).clamp(DRAG[0], DRAG[1]));
+        // a curve is made of many short pieces, and the pen neither slows down nor stops where they meet
+        let line = self.drawing();
+        let least = if line { self.stroke.as_secs_f64().min(DRAG[0]) } else { DRAG[0] };
+        let pace = if self.speed == Speed::Slow { DRAGGING_SLOWLY } else { DRAGGING };
+        let dur = Duration::from_secs_f64((dx.hypot(dy) / pace).clamp(least, DRAG[1]));
+        let (ox, oy) = std::mem::replace(&mut self.grip.way, (dx, dy));
+        // by more than 45 degrees
+        if self.speed == Speed::Fast && dx * ox + dy * oy < 0.7 * dx.hypot(dy) * ox.hypot(oy) {
+            self.pass(gen_, Instant::now() + CORNER)?;
+        }
         let (t0, n) = (Instant::now(), (dur.as_millis() / 7).max(2) as u32);
         for i in 1..=n {
             self.pass(gen_, t0 + dur * i / n)?;
             let t = i as f64 / n as f64;
-            let s = t * t * (3.0 - 2.0 * t);
+            let s = if line { t } else { t * t * (3.0 - 2.0 * t) };
             let p = if i == n { to } else { ((from.0 as f64 + dx * s).round() as i32, (from.1 as f64 + dy * s).round() as i32) };
             self.tip.at(p.0, p.1);
             if !self.practice {
@@ -562,9 +617,12 @@ impl Executor {
             let f = self.store.latest();
             f.map_or((x, y), |f| way_in((x, y), [f.x, f.y, f.x + f.w as i32, f.y + f.h as i32]))
         });
-        // in a row of steps the eye follows anyway
-        let speed = if self.follows && self.speed != Speed::Deliberate { Speed::Fast } else { self.speed };
-        let (pts, dur) = path(from, (x, y), speed);
+        let pace = match self.speed {
+            Speed::Slow => SLOW,
+            Speed::Fast if self.follows => IN_A_ROW,
+            Speed::Fast => FAST,
+        };
+        let (pts, dur) = path(from, (x, y), pace);
         let (t0, n) = (Instant::now(), pts.len());
         for (i, p) in pts.into_iter().enumerate() {
             self.live(gen_)?;
@@ -645,7 +703,8 @@ impl Executor {
             Action::Wait { .. } => {
                 started.get_or_insert_with(Instant::now);
                 let (before, from) = (self.store.latest(), if self.follows { self.last_press } else { Instant::now() });
-                self.rest(gen_, from, Settle::patient(self.settle.quiet))?;
+                let s = Settle::patient(self.settle.quiet);
+                self.rest(gen_, from, if self.eager { Settle { first: self.settle.first, ..s } } else { s })?;
                 Ok(before.zip(self.store.latest()).is_some_and(|(b, now)| self.store.differs(&b, &now, from)))
             }
             Action::OpenApp { name } => {
@@ -718,7 +777,7 @@ impl Executor {
         if next() != 0 && !gone() {
             self.hurried = true;
             // a target that was on the picture already can be pressed at once; the keyboard needs the focus in its place first
-            if next() == Next::KEYS || a.point().is_none() {
+            if (next() == Next::KEYS || a.point().is_none()) && !self.draws_on(a) {
                 let s = self.before_keys(a);
                 opens = matches!(a, Action::Hotkey { keys } if has_win(keys));
                 moved = self.store.settle(self.last_press, s, gone);
@@ -776,6 +835,7 @@ impl Executor {
                 return Err(Kind::Failed(BUTTON_DOWN));
             }
             *started = Some(Instant::now());
+            self.grip.moves += 1;
             self.carry(gen_, to)?;
             return self.pointer_step(gen_, a);
         }
@@ -799,19 +859,15 @@ impl Executor {
             self.check(b, None)?;
         }
         started.get_or_insert_with(Instant::now);
-        let hold = match self.speed {
-            Speed::Deliberate => 60,
-            Speed::Balanced => 30,
-            Speed::Fast => 15,
-        };
         self.last_press = Instant::now();
         match a {
-            Action::Hotkey { keys } => self.hotkey(keys, hold)?,
+            Action::Hotkey { keys } => self.hotkey(keys)?,
             Action::Type { text } => self.type_text(gen_, text)?,
             Action::Hold { keys } => self.hold(gen_, keys)?,
             Action::Release => {
                 if self.grip.button.is_some() {
                     self.pass(gen_, Instant::now() + DROP)?;
+                    self.grip.drew = self.speed == Speed::Fast && self.grip.moves > 1;
                 }
                 self.last_press = Instant::now();
                 self.let_go();
@@ -855,11 +911,14 @@ impl Executor {
             }
             _ => {}
         }
-        nap(STAY);
+        // the pointer stays where it is anyway while a line goes on
+        if !self.drawing() {
+            nap(STAY);
+        }
         Ok(())
     }
 
-    fn hotkey(&mut self, keys: &str, hold: u64) -> Result<(), Kind> {
+    fn hotkey(&mut self, keys: &str) -> Result<(), Kind> {
         let c = Combo::parse(keys).map_err(|_| Kind::Failed(BAD_KEY))?;
         // what is held already stays as it is
         let keys: Vec<u16> = c.keys.into_iter().filter(|k| !self.grip.keys.contains(k)).collect();
@@ -867,9 +926,9 @@ impl Executor {
         for &k in &keys {
             self.last_press = Instant::now();
             Self::sent(self.body.key(k, true))?;
-            nap(hold / 3);
+            nap(KEY / 3);
         }
-        nap(hold);
+        nap(KEY);
         for &k in keys.iter().rev() {
             Self::sent(self.body.key(k, false))?;
         }
@@ -879,12 +938,7 @@ impl Executor {
     fn type_text(&mut self, gen_: u64, text: &str) -> Result<(), Kind> {
         let units = text.chars().count().max(1) as u64;
         // the official one was seen to take 3 to 4 ms a letter
-        let gap = match self.speed {
-            Speed::Deliberate => 40,
-            _ if self.search => 12,
-            Speed::Balanced => 3,
-            Speed::Fast => 2,
-        };
+        let gap = if self.search { 12 } else { 3 };
         // long texts are typed faster instead of taking many seconds
         let gap = gap.min((1200 / units).max(2));
         for (i, c) in text.replace("\r\n", "\n").chars().enumerate() {
@@ -1008,6 +1062,11 @@ mod tests {
 
     fn rig_with(speed: Speed, practice: bool) -> Rig {
         let ms = Duration::from_millis;
+        rig_that_waits(speed, practice, Settle { first: ms(30), quiet: ms(20), max: ms(100) })
+    }
+
+    fn rig_that_waits(speed: Speed, practice: bool, settle: Settle) -> Rig {
+        let ms = Duration::from_millis;
         let (s, store, gen_) = (Arc::new(Shared::default()), Arc::new(FrameStore::default()), Arc::new(AtomicU64::new(1)));
         store.push(flat(800, 600, 200));
         let lease = Arc::new(Lease::default());
@@ -1022,7 +1081,8 @@ mod tests {
             patience: ms(200),
             store: store.clone(),
             speed,
-            settle: Settle { first: ms(30), quiet: ms(20), max: ms(100) },
+            settle,
+            stroke: ms(60),
             generation: gen_.clone(),
             reserved: vec![Combo::parse("ctrl+alt+shift+enter").unwrap()],
             aimed: None,
@@ -1035,6 +1095,7 @@ mod tests {
             follows: false,
             grip: Grip::default(),
             search: false,
+            eager: false,
         };
         let ((tx, jrx), (otx, rx)) = (channel(), channel());
         let thread = std::thread::spawn(move || h.run(jrx, move |o| drop(otx.send(o))));
@@ -1248,7 +1309,7 @@ mod tests {
 
     #[test]
     fn the_loan_is_short() {
-        let r = rig(Speed::Deliberate);
+        let r = rig(Speed::Slow);
         r.tx.send(Job::Aim { gen_: 1, x: 400, y: 300, basis: r.basis.clone() }).unwrap();
         let t = Arc::new(Mutex::new(None));
         let t2 = t.clone();
@@ -1421,7 +1482,7 @@ mod tests {
 
     #[test]
     fn takeover_stops_before_the_click() {
-        let r = rig(Speed::Deliberate);
+        let r = rig(Speed::Slow);
         r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Click { x: 700, y: 500 }, basis: r.basis.clone(), follows: false }).unwrap();
         std::thread::sleep(Duration::from_millis(80));
         let t = Instant::now();
@@ -1433,18 +1494,18 @@ mod tests {
 
     #[test]
     fn typing_can_be_interrupted() {
-        let r = rig(Speed::Deliberate);
-        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Type { text: "a".repeat(80) }, basis: r.basis.clone(), follows: false }).unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        let r = rig(Speed::Fast);
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: Action::Type { text: "a".repeat(400) }, basis: r.basis.clone(), follows: false }).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
         r.gen_.store(2, Ordering::Relaxed);
         let Kind::Aborted { typed } = r.rx.recv().unwrap().kind else { panic!() };
-        assert!((2..40).contains(&typed), "{typed}");
+        assert!((2..390).contains(&typed), "{typed}");
         assert_eq!(r.events().len(), typed);
     }
 
     #[test]
     fn long_texts_do_not_take_long() {
-        let r = rig(Speed::Balanced);
+        let r = rig(Speed::Fast);
         r.s.start.store(true, Ordering::Relaxed);
         let took = |n: usize, app: bool| {
             let text = "a".repeat(n);
@@ -1562,6 +1623,105 @@ mod tests {
         assert_eq!(r.events(), ["Left up", "to 30,40"]);
     }
 
+    fn to(x: i32, y: i32) -> Action {
+        Action::Move { x, y }
+    }
+
+    /// All steps of one answer, each at a place touched before; how long each took, and what the mouse did.
+    fn in_a_row(speed: Speed, steps: &[Action]) -> (Vec<u128>, Vec<Vec<String>>) {
+        let ms = Duration::from_millis;
+        let r = rig_that_waits(speed, false, Settle { first: ms(350), quiet: ms(150), max: ms(1500) });
+        let one = |(i, a): (usize, &Action)| {
+            r.next.set(steps.get(i + 1), true);
+            let (kind, _, took) = r.then(a.clone());
+            assert!(matches!(kind, Kind::Done { .. }), "{a:?}: {kind:?}");
+            (took, r.events())
+        };
+        steps.iter().enumerate().map(one).unzip()
+    }
+
+    #[test]
+    fn a_line_is_drawn_without_stopping_on_the_way() {
+        let left = || hold("mouse_left");
+        let (took, did) = in_a_row(Speed::Fast, &[
+            to(100, 100), left(), to(110, 100), to(126, 108), to(134, 124), to(134, 140), Action::Release,
+            to(300, 300), left(), to(310, 300), to(320, 310), Action::Release, Action::Click { x: 9, y: 9 },
+        ]);
+        assert!(took[2] >= 250, "the first piece is slow, for it may be a file that is taken along: {took:?}");
+        assert!(took[3..5].iter().all(|t| (60..140).contains(t)), "in the middle of the line: {took:?}");
+        assert!(took[5] >= 250, "it comes to rest before the button goes up: {took:?}");
+        assert!((80..200).contains(&took[6]) && took[7] < 170, "on to the next line: {took:?}");
+        assert!(took[0] >= 150 && took[11] >= 230, "before the first line and after the last one all is as ever: {took:?}");
+        // no corner is left out, and no place on the way is passed in a leap
+        for (i, end) in [(2, "to 110,100"), (3, "to 126,108"), (4, "to 134,124"), (5, "to 134,140"), (9, "to 310,300"), (10, "to 320,310")] {
+            assert_eq!(did[i].last().unwrap(), end);
+        }
+        assert_eq!(did[3], ["to 112,101", "to 114,102", "to 116,103", "to 118,104", "to 120,105", "to 122,106", "to 124,107", "to 126,108"]);
+        assert_eq!(buttons_and_keys(&did.concat()), ["Left down", "Left up", "Left down", "Left up", "Left down", "Left up"]);
+    }
+
+    #[test]
+    fn a_line_rests_where_it_turns_sharply() {
+        let (took, _) = in_a_row(Speed::Fast, &[to(100, 100), hold("mouse_left"), to(130, 100), to(160, 110), to(190, 120), to(200, 90), to(230, 85), Action::Release]);
+        assert!(took[3].min(took[4]) < 105 && took[5] >= 60 + 25, "{took:?}");
+    }
+
+    #[test]
+    fn what_is_carried_is_as_slow_as_ever() {
+        let (left, pause) = (|| hold("mouse_left"), || Action::Pause { ms: 30 });
+        // to one place, and with a stop over a folder on the way
+        let (took, _) = in_a_row(Speed::Fast, &[to(100, 100), left(), to(110, 100), Action::Release, to(120, 100), left(), to(130, 100), to(140, 100), pause(), to(150, 100), Action::Release]);
+        for i in [2, 6, 7, 9] {
+            assert!(took[i] >= 140, "{i}: {took:?}");
+        }
+        assert!(took[3] >= 80 + 150 && took[4] >= 150, "one way only is no line: {took:?}");
+        let (took, _) = in_a_row(Speed::Fast, &[Action::Drag { x: 100, y: 100, to: (110, 100) }, to(120, 100), to(130, 100), left(), Action::Release]);
+        assert!(took[0] >= 60 + 120 + 80 && took[2] >= 150, "{took:?}");
+        // nobody knows yet whether more comes
+        let r = rig(Speed::Fast);
+        for a in [to(100, 100), left(), to(110, 100)] {
+            r.go(a);
+        }
+        r.next.set(None, false);
+        assert!(r.then(to(120, 100)).2 >= 140);
+    }
+
+    #[test]
+    fn slow_can_be_followed_with_the_eye_and_is_slow_with_the_mouse_only() {
+        let far = [Action::Click { x: 700, y: 100 }, Action::Click { x: 100, y: 500 }];
+        let (fast, slow) = (in_a_row(Speed::Fast, &far).0, in_a_row(Speed::Slow, &far).0);
+        assert!(slow[0] >= fast[0] + 200 && slow[1] >= fast[1] + 500, "every way, also the second one of an answer: {fast:?} {slow:?}");
+        let across = Action::Drag { x: 100, y: 100, to: (700, 100) };
+        let (fast, slow) = (in_a_row(Speed::Fast, &[across.clone()]).0, in_a_row(Speed::Slow, &[across]).0);
+        assert!(slow[0] >= fast[0] + 500, "{fast:?} {slow:?}");
+        // a line is drawn as before, piece by piece
+        let line = [to(100, 100), hold("mouse_left"), to(110, 100), to(126, 108), to(134, 124), Action::Release];
+        let (took, did) = in_a_row(Speed::Slow, &line);
+        assert!(took[3] >= 250, "{took:?}");
+        assert_eq!(did[3].last().unwrap(), "to 126,108");
+        // the keyboard is no mouse
+        let keys = [Action::Type { text: "abcdefghij".repeat(5) }, Action::Hotkey { keys: "ctrl+a".into() }];
+        let (fast, slow) = (in_a_row(Speed::Fast, &keys).0, in_a_row(Speed::Slow, &keys).0);
+        assert!((0..2).all(|i| slow[i].abs_diff(fast[i]) < 150), "{fast:?} {slow:?}");
+    }
+
+    #[test]
+    fn a_line_can_be_broken_off_at_any_time() {
+        let r = rig(Speed::Fast);
+        for a in [to(100, 100), hold("mouse_left"), to(110, 100)] {
+            r.go(a);
+        }
+        r.next.set(Some(&to(500, 500)), false);
+        r.tx.send(Job::Do { gen_: 1, step: 0, action: to(400, 400), basis: r.basis.clone(), follows: true }).unwrap();
+        nap(40);
+        r.gen_.store(2, Ordering::Relaxed);
+        let t = Instant::now();
+        let kinds: Vec<Kind> = (0..2).map(|_| r.rx.recv_timeout(Duration::from_secs(1)).unwrap().kind).collect();
+        assert!(kinds.contains(&Kind::Aborted { typed: 0 }) && t.elapsed() < Duration::from_millis(120), "{kinds:?} {:?}", t.elapsed());
+        let e = r.events();
+        assert!(buttons_and_keys(&e).ends_with(&["Left up"]) && !e.contains(&"to 400,400".into()), "{e:?}");
+    }
+
     #[test]
     fn held_keys_stay_for_the_steps_that_follow() {
         let r = rig(Speed::Fast);
@@ -1672,13 +1832,13 @@ mod tests {
 
     #[test]
     fn path_is_smooth_and_exact() {
-        for (sp, max) in [(Speed::Deliberate, 1000), (Speed::Balanced, 380), (Speed::Fast, 130)] {
-            let (p, d) = path((10, 10), (1800, 900), sp);
+        for (pace, max) in [(SLOW, 1000), (FAST, 380), (IN_A_ROW, 130)] {
+            let (p, d) = path((10, 10), (1800, 900), pace);
             assert_eq!(*p.last().unwrap(), (1800, 900));
             assert!(d <= Duration::from_millis(max));
             let first = (p[0].0 - 10).abs() + (p[0].1 - 10).abs();
-            assert!(first < 60, "{sp:?} starts gently: {first}");
+            assert!(first < 60, "{pace:?} starts gently: {first}");
         }
-        assert!(path((5, 5), (5, 5), Speed::Fast).0.is_empty());
+        assert!(path((5, 5), (5, 5), FAST).0.is_empty());
     }
 }

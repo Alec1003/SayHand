@@ -1,13 +1,20 @@
+// a program with windows: no console flashes up when it is started from the desktop
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod accounts;
 mod action;
 mod agent;
 mod annotate;
 mod annotate_demo;
 mod annotate_window;
+mod app;
 mod audio;
 mod auth;
+mod ball;
 mod bench;
 mod capture;
 mod chatgpt;
+mod chord;
 mod config;
 mod console_input;
 mod conversation;
@@ -25,16 +32,25 @@ mod level_meter;
 mod listener;
 mod live_rtc;
 mod log;
+mod memory;
 mod overlay;
 mod phrases;
 mod pointer_lease;
 mod prompts;
+mod replay;
+mod settings_window;
 mod sim;
+mod start_menu;
 mod track;
 mod transcriber;
+mod tray;
+mod trouble;
+mod type_box;
 mod ui;
 mod vision;
+mod voice;
 mod wincrypt;
+mod write_along;
 
 use agent::{Agent, Ev, Hearing, Opts, Parts};
 use anyhow::{Context, Result, bail};
@@ -43,18 +59,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 use windows::Win32::System::Console::*;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 const HELP: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), " — 语音控制 Windows 桌面
 
-用法：", env!("CARGO_PKG_NAME"), " <命令> [选项]
+用法：", env!("CARGO_PKG_NAME"), " <命令> [选项]；不带命令时打开界面
 
   run              运行；默认只记录动作，不操作鼠标键盘
   login [--new]    用 ChatGPT 账号登录，供 auth = \"chatgpt\" 使用；--new 更换账号
   logout           退出登录并删除本机凭据
   models           列出 ChatGPT 订阅可用的模型
   check            检查设置、key、麦克风和显示器，不联网
+  speed <名称>     GPT 的速度：fast 快速，请求带 fast 模式 | normal 普通，单价是快速的一半
+  guide            打开程序，再走一遍第一次使用时的引导
   restore          恢复默认设置和提示词，当前文件移到 backup-<时间>/
   prompt           输出发给模型的提示词和工具定义
   mic              测量各麦克风的音量，不保存、不联网
@@ -79,6 +98,7 @@ run 的选项：
   --say <文字>         模拟终端输入，可重复；仅限未使用 Live 时
   --touch-at <时间>    模拟用户点击，如 9000:600,750;16000:80,20（毫秒:x,y）
   --shots <目录>       保存模拟桌面的每个画面
+  --memory <目录>      从这里读写用户偏好和使用记录；测试时默认不读不写
   --early-audio        连接建立前就开始播放 WAV
   --once <秒>          完成后退出，最长运行时间");
 
@@ -101,6 +121,16 @@ impl Args {
     }
     fn done(self) -> Result<()> {
         if self.rest.is_empty() { Ok(()) } else { bail!("未知参数：{}", self.rest.join(" ")) }
+    }
+}
+
+/// Write into the terminal the command was typed in, unless the output goes somewhere else.
+fn use_terminal() {
+    unsafe {
+        let elsewhere = GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| !h.is_invalid() && matches!(GetFileType(h), FILE_TYPE_DISK | FILE_TYPE_PIPE));
+        if !elsewhere {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
     }
 }
 
@@ -137,16 +167,16 @@ fn cursor(cfg: &config::Config) -> Result<()> {
     let all = displays::list();
     let o = overlay::Overlay::start(Default::default(), cfg.mouse.size, Duration::from_secs_f64(cfg.mouse.rest_s))?;
     // a round on every display, so that the way from one to the other is shown too
-    for speed in [config::Speed::Deliberate, config::Speed::Balanced, config::Speed::Fast] {
-        println!("{speed:?}");
+    for (speed, pace) in [("slow", executor::SLOW), ("fast", executor::FAST), ("in a row", executor::IN_A_ROW)] {
+        println!("{speed}");
         for d in &all {
             let (x, y, w, h) = (d.x, d.y, d.w as i32, d.h as i32);
-            let bar = |text: &str| overlay::Bar { text: text.into(), stop: true, screen: [x, y, w, h], scale: d.scale as f32 / 100.0 };
-            o.bar(Some(bar(if speed == config::Speed::Fast { "比较显卡价格" } else { "执行中" })));
+            let bar = |text: &str| overlay::Bar { text: text.into(), stop: true, moves: true, screen: [x, y, w, h], scale: d.scale as f32 / 100.0 };
+            o.bar(Some(bar(if pace == executor::FAST { "比较显卡价格" } else { "执行中" })));
             let stops = [(x + w / 4, y + h / 3), (x + w * 3 / 4, y + h / 3), (x + w * 3 / 5, y + h * 3 / 4)];
             let mut from = overlay::way_in(stops[0], [x, y, x + w, y + h]);
             for to in stops {
-                let (pts, dur) = executor::path(from, to, speed);
+                let (pts, dur) = executor::path(from, to, pace);
                 for p in &pts {
                     o.at(p.0, p.1);
                     std::thread::sleep(dur / pts.len() as u32);
@@ -204,6 +234,10 @@ fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing> {
         return Ok(Hearing::Always { live, key, http: http.clone() });
     }
     let to = cfg.transcriber().map_err(anyhow::Error::msg)?;
+    if cfg.hears_all() {
+        let key = cfg.key(&to.key_env).with_context(|| format!("不按键说话需要转写服务的 key；也可以将 [provider.{}] live 设为 \"\"", cfg.provider.name))?;
+        return Ok(Hearing::Open(Arc::new(transcriber::Transcriber::new(to, key)?)));
+    }
     Ok(Hearing::Held(match cfg.key(&to.key_env) {
         Ok(k) => Some(Arc::new(transcriber::Transcriber::new(to, k)?)),
         Err(e) => {
@@ -218,9 +252,15 @@ fn check(cfg: &config::Config) -> Result<()> {
     let b = &cfg.provider;
     let credentials = if b.auth == config::AuthMode::Chatgpt { chatgpt::status() } else { key(&b.key_env) };
     println!("模型：{}，{}，{credentials}", describe(b), b.url);
+    if !cfg.provider.tier.is_empty() {
+        println!("速度：{}", if cfg.provider.tier == config::STANDARD { "普通" } else { "快速" });
+    }
     match (cfg.duplex(), cfg.transcriber()) {
         (Some(l), _) => println!("语音：{}（{}），{}，{}", l.model, if l.watch { "音频和屏幕" } else { "仅音频" }, l.url, key(&l.key_env)),
-        (None, Ok(t)) => println!("语音：按住 {}，{} {}，{}，{}", keys::pretty(&cfg.hotkeys.talk), t.api.name(), t.model, t.url, key(&t.key_env)),
+        (None, Ok(t)) => {
+            let how = if cfg.hears_all() { "直接说话".into() } else { format!("按住 {}", keys::pretty(&cfg.hotkeys.talk)) };
+            println!("语音：{how}，{} {}，{}，{}", t.api.name(), t.model, t.url, key(&t.key_env))
+        }
         (None, Err(e)) => println!("语音：{e}"),
     }
     match audio::find_mic(&cfg.audio.microphone) {
@@ -285,7 +325,8 @@ fn mic(cfg: &config::Config) -> Result<()> {
     Ok(())
 }
 
-async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args) -> Result<()> {
+/// `face`: the interface, if this runs behind it. Otherwise the terminal is all there is.
+async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args, face: Option<Arc<app::App>>) -> Result<()> {
     let execute = args.flag("--execute");
     let (wav, sim_file, state) = (args.value("--wav")?, args.value("--sim")?, args.value("--state")?);
     let early_audio = args.flag("--early-audio");
@@ -299,9 +340,15 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args)
     while let Some(s) = args.value("--say")? {
         say.push_back(s);
     }
-    if !say.is_empty() && cfg.duplex().is_some() {
+    if !say.is_empty() && !cfg.whole() {
         bail!("--say 需要将 live 设为 \"\"");
     }
+    // tests neither see nor change what is kept about the user, unless they are told where to find something else
+    let memory = match args.value("--memory")? {
+        Some(dir) => Some(memory::Memory::at(Path::new(&dir), cfg.memory.keep_days)),
+        None if wav.is_some() || sim_file.is_some() || once.is_some() || !say.is_empty() => None,
+        None => memory::Memory::usual(cfg.memory.keep_days),
+    };
     let autostart = args.flag("--start") || wav.is_some() || !say.is_empty();
     args.done()?;
     if execute && (wav.is_some() || sim_file.is_some() || !say.is_empty()) {
@@ -311,8 +358,12 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args)
     if toggle.main().is_none() || confirm.main().is_none() || toggle.same(&confirm) {
         bail!("[hotkeys] toggle 和 confirm 需各含一个非修饰键，且不能相同");
     }
-    let talk = keys::Combo::parse(&cfg.hotkeys.talk)?;
-    if talk.same(&toggle) || talk.same(&confirm) {
+    let talk = keys::to_hold(&cfg.hotkeys.talk).context("[hotkeys] talk")?;
+    let alone = match talk {
+        keys::Hold::Key(k) => keys::Combo { mods: 0, keys: vec![k] },
+        keys::Hold::Mods(mods) => keys::Combo { mods, keys: vec![] },
+    };
+    if [&toggle, &confirm].iter().any(|c| c.same(&alone)) {
         bail!("[hotkeys] talk 不能与 toggle、confirm 相同");
     }
 
@@ -322,11 +373,21 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args)
     let testing = wav.is_some() || sim_file.is_some();
     let ledger = ledger::Ledger::open(&dir.join("costs.jsonl"), if testing { cfg.budget.for_tests() } else { cfg.budget.clone() }, cfg.provider.price.clone())?.on_plan(auth.plan().is_some());
     let http = vision::client()?;
-    let hearing = hearing(&cfg, &http)?;
+    let mut hearing = hearing(&cfg, &http)?;
+    if let Hearing::Always { live, .. } = &mut hearing && cfg.live.open_apps {
+        let names = if sim_file.is_some() { Ok(sim::PROGRAMS.map(String::from).to_vec()) } else { start_menu::programs() };
+        match names {
+            Ok(names) => live.apps = Arc::new(names),
+            Err(e) => println!("开始菜单读取失败，仍由文字请求判断要打开的程序：{e:#}"),
+        }
+    }
     // only a key that is good for something is taken away from the other programs
     let talk = matches!(hearing, Hearing::Held(Some(_))).then_some(talk);
     let whole = matches!(hearing, Hearing::Held(_));
     let store = Arc::new(frame::FrameStore::default());
+    if cfg.model.film {
+        store.film();
+    }
     let sim = sim_file.map(|f| sim::Sim::load(Path::new(&f), state.as_deref(), store.clone(), log.clone())).transpose()?;
     // the console this runs in is in front right now; it is never a reason to look at its display
     let view = Arc::new(match &sim {
@@ -337,13 +398,12 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args)
         s.watch(view.clone(), shots.map(PathBuf::from));
     }
     let screens = view.displays().len() > 1;
-    let responses = cfg.provider.at("responses");
     let line = Some(match cfg.provider.api {
-        config::Api::OpenAi => conversation::Line::new(&responses, auth.clone(), log.clone()),
-        config::Api::DeepSeek => conversation::Line::telling_all(&responses, auth.clone(), log.clone(), http.clone()),
+        config::Api::OpenAi => conversation::Line::new(&cfg.provider.at("responses"), auth.clone(), log.clone()),
+        config::Api::DeepSeek => conversation::Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()),
     });
     let elevated = input::we_are_elevated() && sim.is_none();
-    let case = prompts::Case { screens, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, ask_first: cfg.session.ask_first, elevated, whole };
+    let case = prompts::Case { screens, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, ahead: whole && talk.is_some(), ask_first: cfg.session.ask_first, elevated, whole, film: cfg.model.film, open_task: cfg.live.open_task, memory: memory.is_some(), records: memory.as_ref().is_some_and(|m| m.records()), english: cfg.lang() == config::Lang::En };
     let vision = Arc::new(vision::Vision { http, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case, line });
     let generation = Arc::new(AtomicU64::new(1));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -351,15 +411,20 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args)
     let body: Box<dyn input::InputSink> =
         if execute { Box::new(input::RealInput::default()) } else { Box::new(input::DryInput { sim: sim.clone() }) };
     let ms = Duration::from_millis;
-    let stop = overlay::StopButton::default();
+    let stop = face.as_ref().map(|a| a.buttons.clone()).unwrap_or_default();
     let tip = if sim.is_some() {
         overlay::Tip::default()
     } else {
         let rest = Duration::from_secs_f64(cfg.mouse.rest_s);
-        overlay::Overlay::start(stop.clone(), cfg.mouse.size, rest).map(|o| overlay::Tip::new(o, rest)).unwrap_or_else(|e| {
+        if let Some(a) = &face {
+            a.ball.pointer(cfg.mouse.size, rest);
+            overlay::Tip::new(a.ball.clone(), rest)
+        } else {
+            overlay::Overlay::start(stop.clone(), cfg.mouse.size, rest).map(|o| overlay::Tip::new(o, rest)).unwrap_or_else(|e| {
             println!("光标叠加层不可用：{e:#}");
             overlay::Tip::default()
         })
+        }
     };
     // our own marks are no change of the screen
     let ours = |store: &Arc<frame::FrameStore>| {
@@ -392,8 +457,9 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args)
         store: store.clone(),
         speed: cfg.mouse.speed,
         settle: frame::Settle { first: ms(cfg.screen.first_change_ms), quiet: ms(cfg.screen.quiet_ms), max: ms(cfg.screen.max_settle_ms) },
+        stroke: ms(cfg.mouse.stroke_ms),
         generation: generation.clone(),
-        reserved: [&toggle, &confirm].into_iter().chain(&talk).cloned().collect(),
+        reserved: [&toggle, &confirm].into_iter().chain(talk.is_some().then_some(&alone)).cloned().collect(),
         aimed: None,
         practice: !execute && sim.is_none(),
         last_press: std::time::Instant::now(),
@@ -404,15 +470,21 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args)
         follows: false,
         grip: executor::Grip::default(),
         search: false,
+        eager: cfg.provider.twice,
     };
     let (jobs, jobs_rx) = std::sync::mpsc::channel();
     let htx = tx.clone();
     let executor = std::thread::spawn(move || executor.run(jobs_rx, move |o| drop(htx.send(Ev::Executed(o)))));
 
+    // the hooks are there as long as this is
+    let mut _hooks = None;
     if sim.is_none() {
-        let gtx = tx.clone();
+        let (gtx, app) = (tx.clone(), face.clone());
         let core = input_hook::Core::new(toggle, confirm, lease, ink.watch.clone(), stop).talking_with(talk);
-        input_hook::start(core, generation.clone(), move |g| drop(gtx.send(Ev::Guard(g))))?;
+        _hooks = Some(input_hook::start(core, generation.clone(), move |g| match &app {
+            Some(a) => a.guard(g),
+            None => drop(gtx.send(Ev::Guard(g))),
+        })?);
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         println!("模型：{}", describe(&cfg.provider));
         price_hint(&cfg);
@@ -420,6 +492,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args)
             Hearing::Always { live, .. } => println!("语音：{}（{}）", live.model, if live.watch { "音频和屏幕持续传输" } else { "音频持续传输" }),
             Hearing::Held(Some(s)) => println!("语音：按住 {}，{}；也可在终端输入", keys::pretty(&cfg.hotkeys.talk), s.name()),
             Hearing::Held(None) => println!("语音：不可用，请在终端输入"),
+            Hearing::Open(s) => println!("语音：直接说话，{}；没有人说话时不联网", s.name()),
         }
         println!("模式：{}", if execute { "执行" } else { "仅记录" });
         if execute && !input::we_are_elevated() {
@@ -452,21 +525,38 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args)
     let pages = frame_history::Pages::start(store.clone(), move || front.as_ref().map_or_else(input::real_front_title, |s| s.state()));
     let opts = Opts { source, sim, execute, early_audio, once, autostart, mic, touch, say };
     let typing = tx.clone();
-    let _terminal = whole.then(|| console_input::start(move |t| drop(typing.send(Ev::Typed(t)))));
+    let _terminal = (whole && face.is_none()).then(|| console_input::start(move |t| drop(typing.send(Ev::Typed(t)))));
+    if let Some(a) = &face {
+        a.up(tx.clone(), match &hearing {
+            Hearing::Always { .. } | Hearing::Open(_) => app::Heard::Always,
+            Hearing::Held(Some(_)) => app::Heard::Key(keys::pretty(&cfg.hotkeys.talk)),
+            Hearing::Held(None) => app::Heard::Typing,
+        });
+    }
     let number = generation.clone();
     // the job channel closes at the end, whatever that is; the executor releases every key before its thread ends
-    executor::until_let_go(Agent::new(Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing }).run(rx), number, executor).await;
+    executor::until_let_go(Agent::new(Parts { cfg, view, log, ledger, vision, store, pages, generation, next, tip, jobs, tx, ink, opts, hearing, memory }).run(rx), number, executor).await;
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let mut args = Args { rest: std::env::args().skip(1).collect() };
-    if args.rest.is_empty() || args.flag("--help") || args.flag("-h") {
+/// Without arguments the program has its interface, with them it is a command for the terminal.
+fn main() -> Result<()> {
+    let args = Args { rest: std::env::args().skip(1).collect() };
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let guide = args.rest == ["guide"];
+    if guide || args.rest.is_empty() {
+        // nobody would see it anywhere else
+        return app::start(guide).inspect_err(|e| settings_window::complain(&format!("{e:#}")));
+    }
+    use_terminal();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(command(args))
+}
+
+async fn command(mut args: Args) -> Result<()> {
+    if args.flag("--help") || args.flag("-h") {
         println!("{HELP}");
         return Ok(());
     }
-    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     disable_quick_edit();
     // the files the user edits are beside the program, or beside the settings that were named
     let own = args.value("--config")?.map(PathBuf::from);
@@ -477,14 +567,28 @@ async fn main() -> Result<()> {
     }
     if own.is_none() {
         for f in home.prepare()? {
-            println!("已创建 {f}");
+            println!("{f}");
         }
     }
+    let settings = own.clone().unwrap_or_else(|| home.settings());
+    if args.rest.first().is_some_and(|a| a == "speed") {
+        let name = args.value("speed")?.expect("it is there");
+        args.done()?;
+        let tier = match name.as_str() {
+            "fast" => config::FAST,
+            "normal" => config::STANDARD,
+            _ => bail!("speed 应为 fast 或 normal"),
+        };
+        let text = config::with_line(&prompts::read_text(&settings)?, "provider.openai", "tier", &format!("\"{tier}\"")).map_err(anyhow::Error::msg)?;
+        prompts::write_text(&settings, &text)?;
+        println!("GPT 的速度已切换为 {name}，重新启动后生效");
+        return Ok(());
+    }
     let (provider, auth) = (args.value("--provider")?, args.value("--auth")?.map(|a| auth_mode(&a)).transpose()?);
-    let cfg = config::Config::load(own.as_deref().unwrap_or(&home.settings()), provider.as_deref(), auth)?.beside(&home.0);
+    let cfg = config::Config::load(&settings, provider.as_deref(), auth)?.beside(&home.0);
     if own.is_none() {
         for f in home.prepare_for(&cfg.provider.name, cfg.provider.api)? {
-            println!("已创建 {f}");
+            println!("{f}");
         }
     }
     let prompts = home.prompts(&cfg.provider.name, cfg.provider.api)?;
@@ -492,7 +596,7 @@ async fn main() -> Result<()> {
         bail!("缺少命令，用 --help 查看用法");
     }
     match args.rest.remove(0).as_str() {
-        "run" => run(cfg, prompts, args).await,
+        "run" => run(cfg, prompts, args, None).await,
         "login" => {
             let new = args.flag("--new");
             args.done()?;
@@ -512,7 +616,7 @@ async fn main() -> Result<()> {
             }
         }
         "prompt" => {
-            let case = prompts::Case { screens: displays::list().len() > 1, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, ask_first: cfg.session.ask_first, elevated: input::we_are_elevated(), whole: cfg.duplex().is_none() };
+            let case = prompts::Case { screens: displays::list().len() > 1, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, ahead: cfg.whole(), ask_first: cfg.session.ask_first, elevated: input::we_are_elevated(), whole: cfg.whole(), film: cfg.model.film, open_task: cfg.live.open_task, memory: true, records: cfg.memory.keep_days > 0, english: cfg.lang() == config::Lang::En };
             println!("{:#}", vision::fixed_part(&prompts, case));
             Ok(())
         }

@@ -49,7 +49,7 @@ const PACKET: usize = RATE as usize / 50;
 /// What was said while connecting goes out a little faster than it was spoken, and without its pauses: sent all at once it would only
 /// pile up on the other side, which plays it at the usual speed.
 const CHUNK_PACE: Duration = Duration::from_millis(36);
-const QUIET: u16 = 330;
+pub const QUIET: u16 = 330;
 
 pub enum LineEv {
     Text(String),

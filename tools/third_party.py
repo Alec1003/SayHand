@@ -33,7 +33,8 @@ def texts(folder):
             yield from (f for f in sorted(place.iterdir()) if f.is_file() and f.name.upper().startswith(("LICEN", "COPYING", "NOTICE", "COPYRIGHT")))
 
 
-by_text = {}
+# Compiled in by a package that does not carry its licence.
+by_text = {(ROOT / "tools/licenses/webview2-sdk.txt").read_text("utf-8").strip(): ["Microsoft Edge WebView2 SDK, WebView2LoaderStatic.lib in webview2-com-sys (BSD-3-Clause)"]}
 missing = []
 for p in packages():
     name = f"{p['name']} {p['version']} ({p['license'] or 'see text'})"

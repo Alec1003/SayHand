@@ -5,7 +5,7 @@ use crate::config::{Live, at};
 use crate::frame::FrameStore;
 use crate::key::Key;
 use crate::ledger::{LIVE_PER_MIN, Ledger, WATCH_LEAST_S, WATCH_PER_MIN};
-use crate::live_rtc::{self, Line, LineEv};
+use crate::live_rtc::{self, Line, LineEv, QUIET};
 use crate::log::Log;
 use crate::prompts::Prompts;
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,8 +30,14 @@ pub enum ListenEv {
     /// `sees`: Live also gets the screen and calls when something has to be done.
     Up { ms: u64, sees: bool },
     Heard { text: String, end_ms: u64 },
+    /// What was said between two pauses, by somebody who writes it down afterwards. `more`: somebody is speaking already, or more is on its way.
+    Words { text: String, began: Instant, ended: Instant, more: bool },
+    /// Somebody speaks, or what they said is not written down yet.
+    Coming(bool),
     /// `think`: what is asked takes finding out or planning before the first step.
     Decision { addressed: f64, actionable: f64, think: bool },
+    /// The program Live thinks has to be opened now, and how probable it is that it has to be, and that the words are for us.
+    App { name: String, sure: f64, addressed: f64 },
     /// Live wants the executor to do something now, because of what was said or of what it sees.
     Handed { think: bool },
     /// What Live says to itself. Often a short order; names and numbers in it may be wrong.
@@ -46,10 +52,22 @@ fn how(p: &Prompts) -> Value {
     json!({"type": "choice", "name": "how", "instructions": p.question("live_how"), "choices": choices})
 }
 
+/// What was chosen, and how probable it is. None: nothing.
+fn chosen(answer: &Value) -> Option<(String, f64)> {
+    let c = answer["choice"].as_str().filter(|c| *c != "none")?;
+    let p = answer["probabilities"].as_array()?.iter().find(|p| p["value"] == c)?["probability"].as_f64()?;
+    Some((c.into(), p))
+}
+
 /// Asked about the words after every new piece of them.
-fn triggers(p: &Prompts) -> Value {
+fn triggers(p: &Prompts, apps: &[String]) -> Value {
     let ask = |name: &str| json!({"type": "predicate", "name": name, "instructions": p.question(&format!("live_{name}"))});
-    json!([{"type": "decisions", "event_type": "session.input_transcript.delta", "decisions": {"questions": [ask("addressed"), ask("actionable"), how(p)]}}])
+    let mut questions = vec![ask("addressed"), ask("actionable"), how(p)];
+    if !apps.is_empty() {
+        let choices: Vec<_> = std::iter::once("none").chain(apps.iter().map(String::as_str)).map(|a| json!({"value": a})).collect();
+        questions.push(json!({"type": "choice", "name": "open_app", "instructions": p.question("live_open_app"), "choices": choices}));
+    }
+    json!([{"type": "decisions", "event_type": "session.input_transcript.delta", "decisions": {"questions": questions}}])
 }
 
 fn session(m: &Live, p: &Prompts) -> Value {
@@ -57,7 +75,7 @@ fn session(m: &Live, p: &Prompts) -> Value {
         "model": m.model, "instructions": p.live(false), "speech_eagerness": "low", "store": false,
         "audio": {"format": {"type": "audio/pcm", "rate": RATE}, "output": {"voice": "marin"}},
         "delegation": {"type": "client", "acknowledgement_delay_ms": 800},
-        "triggers": triggers(p),
+        "triggers": triggers(p, &m.apps),
     })
 }
 
@@ -65,7 +83,7 @@ fn watching(m: &Live, p: &Prompts) -> Value {
     json!({
         "model": m.model, "instructions": p.live(true), "speech_eagerness": "high", "store": false,
         "delegation": {"type": "decisions", "decisions": {"model": m.decide, "questions": [how(p)]}},
-        "triggers": triggers(p),
+        "triggers": triggers(p, &m.apps),
     })
 }
 
@@ -112,6 +130,27 @@ impl Wire {
                 None => bail!("Live 连接断开"),
             },
         }
+    }
+}
+
+/// So much of a pause stays when the rest of it is left out, in chunks.
+const PAUSE_KEPT: usize = 5;
+
+/// What was said before the session was there had to wait. Live does not listen faster than people speak, so its words would come late for as
+/// long as the session lasts. Until it has caught up, it does not get to hear all of the silence.
+#[derive(Default)]
+struct Late {
+    /// So many chunks behind.
+    chunks: usize,
+    quiet: usize,
+}
+
+impl Late {
+    fn leaves_out(&mut self, chunk: &[i16]) -> bool {
+        self.quiet = if chunk.iter().all(|s| s.unsigned_abs() < QUIET) { self.quiet + 1 } else { 0 };
+        let out = self.chunks > 0 && self.quiet > PAUSE_KEPT;
+        self.chunks -= out as usize;
+        out
     }
 }
 
@@ -200,6 +239,7 @@ impl Listener {
         let mut kinds = std::collections::HashSet::new();
         // handed over, but not yet known how to go about it
         let mut handed: Option<(String, tokio::time::Instant)> = None;
+        let mut late = Late::default();
         loop {
             tokio::select! {
                 // chunks queue up in the channel until the session has started, so the first words are not lost
@@ -207,6 +247,12 @@ impl Listener {
                     let Some(c) = c else { bail!("音频结束") };
                     if m.sent == 0 {
                         self.log.audio_started();
+                    }
+                    if late.leaves_out(&c) {
+                        if late.chunks == 0 {
+                            self.log.ev("caught_up", json!({"s": t0.elapsed().as_secs_f64()}));
+                        }
+                        continue;
                     }
                     wire.hear(&c, audio.len()).await?;
                     m.sent += 1;
@@ -255,6 +301,8 @@ impl Listener {
                     match kind {
                         "session.started" => {
                             started = true;
+                            late.chunks = audio.len();
+                            self.log.ev("behind", json!({"ms": audio.len() * 40}));
                             on(ListenEv::Up { ms: t0.elapsed().as_millis() as u64, sees });
                         }
                         "session.input_transcript.delta" => on(ListenEv::Heard {
@@ -271,6 +319,12 @@ impl Listener {
                                 handed = None;
                                 on(ListenEv::Handed { think });
                             } else if let (Some(addressed), Some(actionable)) = (p("addressed"), p("actionable")) {
+                                // first, so that nobody is asked with a picture about a program that is being opened already
+                                match a("open_app").map(chosen) {
+                                    Some(Some((name, sure))) => on(ListenEv::App { name, sure, addressed }),
+                                    Some(None) => self.log.ev("live_app", json!({"name": null})),
+                                    None => {}
+                                }
                                 on(ListenEv::Decision { addressed, actionable, think });
                             }
                         }
@@ -307,6 +361,29 @@ impl Listener {
 mod tests {
     use super::*;
     use crate::config::Budget;
+
+    #[test]
+    fn what_had_to_wait_is_made_up_for_in_the_pauses() {
+        let (talk, still) = (vec![5000i16; CHUNK], vec![40i16; CHUNK]);
+        let mut late = Late { chunks: 20, quiet: 0 };
+        let mut heard = |c: &Vec<i16>, n: usize| (0..n).filter(|_| !late.leaves_out(c)).count();
+        assert_eq!(heard(&talk, 30), 30, "nothing that is said is left out");
+        assert_eq!(heard(&still, 4), 4, "nor is a short pause");
+        assert_eq!((heard(&talk, 10), heard(&still, 15)), (10, 5));
+        assert_eq!((heard(&talk, 10), heard(&still, 30)), (10, 20), "and then it has caught up");
+        assert_eq!(heard(&still, 100), 100);
+    }
+
+    #[test]
+    fn live_is_asked_which_program_to_open() {
+        let p = Prompts::default();
+        let q = |apps: &[String]| triggers(&p, apps)[0]["decisions"]["questions"].as_array().unwrap().clone();
+        assert_eq!(q(&[]).len(), 3, "nobody has asked for it, and no name of a program leaves the PC");
+        let with = q(&["记事本".into(), "计算器".into()]);
+        assert_eq!(with[3]["choices"], json!([{"value": "none"}, {"value": "记事本"}, {"value": "计算器"}]));
+        let a = |c: &str| json!({"name": "open_app", "choice": c, "probabilities": [{"value": "none", "probability": 0.13}, {"value": "记事本", "probability": 0.47}]});
+        assert_eq!((chosen(&a("记事本")), chosen(&a("none")), chosen(&a("画图"))), (Some(("记事本".into(), 0.47)), None, None));
+    }
     use crate::frame::tests::flat;
     use crate::live_rtc::tests::{Got, stand_in};
 
@@ -319,8 +396,11 @@ mod tests {
         store.push(flat(2560, 1440, 40));
         let key = Key::fake("test");
         let ledger = Ledger::open(&{ std::fs::create_dir_all(&dir).unwrap(); dir.join("costs.jsonl") }, Budget { daily_usd: 1.0, total_usd: 0.0 }, Default::default()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.provider.live = crate::config::GPT_LIVE.into();
+        let model = cfg.duplex().unwrap();
         let listener = Listener {
-            http: reqwest::Client::new(), key, model: crate::config::Config::default().duplex().unwrap(), ledger: ledger.clone(), log: Log::open(&dir, true).unwrap(),
+            http: reqwest::Client::new(), key, model, ledger: ledger.clone(), log: Log::open(&dir, true).unwrap(),
             screen: Some(store.clone()), prompts: Arc::default(), line_url: url,
         };
         let ((atx, arx), (ntx, nrx), (stop, srx), (etx, mut evs)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel(), oneshot::channel(), mpsc::unbounded_channel());

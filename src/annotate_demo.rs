@@ -33,7 +33,7 @@ fn script(st: &Stage) -> Vec<(f32, Cue)> {
     };
     let put = |id: &str, shape: Shape, text: &str, look: (&str, &str, &str)| {
         let look = Look::named(look.0, look.1, look.2);
-        Cue::Do(Cmd::Put { id: id.into(), shape, text: text.into(), look, stay: Stay::Keep, answer: false, with: None, place: st.place })
+        Cue::Do(Cmd::Put { id: id.into(), shape, text: text.into(), more: false, look, stay: Stay::Keep, answer: false, with: None, place: st.place })
     };
     let restyle = |id: &str, c: &str, p: &str, s: &str| Cue::Do(Cmd::Restyle { which: id.into(), look: Look::named(c, p, s) });
     let auto = ("auto", "auto", "auto");
@@ -43,6 +43,7 @@ fn script(st: &Stage) -> Vec<(f32, Cue)> {
         id: "tip".into(),
         shape: Shape::Text(p(1180.0, 640.0)),
         text: "最便宜：每张图 0.004 元".into(),
+        more: false,
         look: Look::default(),
         stay: Stay::Keep,
         answer: false,
@@ -141,7 +142,7 @@ pub fn on_screen() -> Result<()> {
     let keys = crate::config::Hotkeys::default();
     let core = input_hook::Core::new(Combo::parse(&keys.toggle)?, Combo::parse(&keys.confirm)?, Default::default(), ink.watch.clone(), Default::default());
     let (tx, rx) = std::sync::mpsc::channel();
-    input_hook::start(core, Default::default(), move |g| drop(tx.send(g)))?;
+    let _hooks = input_hook::start(core, Default::default(), move |g| drop(tx.send(g)))?;
     println!("标注演示，约 21 秒，连按两次 Esc 结束。标注位置对应一张示例图片，与屏幕内容无关。");
     let t0 = Instant::now();
     let mut cues = script(&st).into_iter().peekable();

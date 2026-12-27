@@ -1,6 +1,6 @@
 //! The assistant's own mouse pointer: a small window that clicks pass through, that never takes the focus,
 //! and that is left out of screen captures so neither the model nor our own comparisons see it. It is there only while there is something
-//! to click, and leaves the screen over its edge. At the top of the screen a bar says what is going on, with a button that stops it.
+//! to do, and goes to the top of the screen when that is over. There a bar says what is going on, with a button that stops it.
 use crate::annotate_window::Pill;
 use anyhow::{Context, Result};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -17,7 +17,9 @@ pub trait Pointer: Send + Sync {
     fn at(&self, x: i32, y: i32);
     /// Show that something is being clicked here.
     fn press(&self);
-    /// Nothing to do for now: it goes.
+    /// A task is going on: it stays where it is, also when there is nothing to do for a while.
+    fn stay(&self) {}
+    /// Nothing to do any more: it goes.
     fn leave(&self) {}
     /// What stands at the top of the screen; None: nothing.
     fn bar(&self, _: Option<Bar>) {}
@@ -29,23 +31,51 @@ pub struct Bar {
     pub text: String,
     /// With a button that stops everything.
     pub stop: bool,
+    /// Something in it moves: we are at work, however long nothing else is to be seen.
+    pub moves: bool,
     /// The screen: x, y, width, height; and its scaling.
     pub screen: [i32; 4],
     pub scale: f32,
 }
 
-/// Where the stop button is (x0, y0, x1, y1 on the desktop) while there is one. The bar lets clicks through,
+/// What can be pressed at the top of the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Press {
+    Stop,
+    /// Yes and no to a question.
+    Yes,
+    No,
+    /// The ball itself, or the words beside it: the user wants to type.
+    Ball,
+    /// The same with the right mouse button: what else there is.
+    Menu,
+    /// The button beside a trouble that makes it go away.
+    Mend,
+    /// Open the microphone.
+    Mic,
+    /// The little cross: the ball goes, and nobody is listened to any more.
+    Hide,
+    /// Where the user types. It gets its clicks itself.
+    Field,
+}
+
+/// Where the buttons are (x0, y0, x1, y1 on the desktop) while there are any, those on top first. What they are on lets clicks through,
 /// so it is the mouse hook that finds out whether the user means it.
 #[derive(Clone, Default)]
-pub struct StopButton(Arc<Mutex<Option<[i32; 4]>>>);
+pub struct StopButton(Arc<Mutex<Vec<(Press, [i32; 4])>>>);
 
 impl StopButton {
+    /// Only the one that stops.
     pub fn set(&self, area: Option<[i32; 4]>) {
-        *self.0.lock().unwrap() = area;
+        self.set_all(area.map(|a| (Press::Stop, a)).into_iter().collect());
     }
 
-    pub fn at(&self, x: i32, y: i32) -> bool {
-        self.0.lock().unwrap().is_some_and(|[x0, y0, x1, y1]| (x0..x1).contains(&x) && (y0..y1).contains(&y))
+    pub fn set_all(&self, all: Vec<(Press, [i32; 4])>) {
+        *self.0.lock().unwrap() = all;
+    }
+
+    pub fn at(&self, x: i32, y: i32) -> Option<Press> {
+        self.0.lock().unwrap().iter().find(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&x) && (*y0..*y1).contains(&y)).map(|b| b.0)
     }
 }
 
@@ -61,7 +91,7 @@ impl Pointer for NoPointer {
 #[derive(Clone)]
 pub struct Tip {
     pointer: Arc<dyn Pointer>,
-    /// So long after the last thing it did it goes by itself.
+    /// So long after the last thing it did it goes by itself, unless a task is going on.
     rest: Duration,
     now: Arc<Mutex<Place>>,
 }
@@ -70,6 +100,7 @@ pub struct Tip {
 struct Place {
     at: Option<(i32, i32)>,
     since: Option<Instant>,
+    stays: bool,
 }
 
 impl Default for Tip {
@@ -86,7 +117,7 @@ impl Tip {
     /// None while it is not on the screen.
     pub fn get(&self) -> Option<(i32, i32)> {
         let n = self.now.lock().unwrap();
-        n.at.filter(|_| n.since.is_some_and(|t| t.elapsed() < self.rest))
+        n.at.filter(|_| n.since.is_some_and(|t| n.stays || t.elapsed() < self.rest))
     }
 
     /// Where it was last, also if it has left the screen since.
@@ -95,7 +126,10 @@ impl Tip {
     }
 
     pub fn at(&self, x: i32, y: i32) {
-        *self.now.lock().unwrap() = Place { at: Some((x, y)), since: Some(Instant::now()) };
+        {
+            let mut n = self.now.lock().unwrap();
+            (n.at, n.since) = (Some((x, y)), Some(Instant::now()));
+        }
         self.pointer.at(x, y);
     }
 
@@ -103,8 +137,16 @@ impl Tip {
         self.pointer.press();
     }
 
+    pub fn stay(&self) {
+        self.now.lock().unwrap().stays = true;
+        self.pointer.stay();
+    }
+
     pub fn leave(&self) {
-        self.now.lock().unwrap().since = None;
+        {
+            let mut n = self.now.lock().unwrap();
+            (n.since, n.stays) = (None, false);
+        }
         self.pointer.leave();
     }
 
@@ -113,25 +155,25 @@ impl Tip {
     }
 }
 
-/// Where the pointer comes in from on its way to a point of a screen (x0, y0, x1, y1): over the nearest edge, but from no further than this,
-/// or a click would take longer.
-pub fn way_in(to: (i32, i32), on: [i32; 4]) -> (i32, i32) {
-    const FAR: i32 = 420;
-    let (edge, d) = nearest_edge(to, on);
-    let d = d.min(FAR);
-    (to.0 + edge.0 * d, to.1 + edge.1 * d)
+/// Where the pointer lives on a screen (x0, y0, x1, y1): it goes there when there is nothing left to do, and comes from there.
+/// For now that is the middle of the bar at the top.
+fn home(on: [i32; 4]) -> (i32, i32) {
+    ((on[0] + on[2]) / 2, on[1] + (on[3] - on[1]) / 45)
 }
 
-/// The direction of the nearest edge, and how far it is.
-fn nearest_edge(at: (i32, i32), on: [i32; 4]) -> ((i32, i32), i32) {
-    let all = [((-1, 0), at.0 - on[0]), ((0, -1), at.1 - on[1]), ((1, 0), on[2] - at.0), ((0, 1), on[3] - at.1)];
-    let (e, d) = all.into_iter().min_by_key(|e| e.1).expect("four of them");
-    (e, d.max(0))
+/// Where it comes in from on its way to a point: from the side of its home, but from no further than this, or a click would take longer.
+pub fn way_in(to: (i32, i32), on: [i32; 4]) -> (i32, i32) {
+    const FAR: f64 = 420.0;
+    let h = home(on);
+    let (dx, dy) = ((h.0 - to.0) as f64, (h.1 - to.1) as f64);
+    let part = (FAR / dx.hypot(dy).max(1.0)).min(1.0);
+    (to.0 + (dx * part).round() as i32, to.1 + (dy * part).round() as i32)
 }
 
 enum Cmd {
     At(i32, i32),
     Press,
+    Stay,
     Leave,
     Bar(Option<Bar>),
 }
@@ -145,6 +187,9 @@ impl Pointer for Overlay {
     fn press(&self) {
         let _ = self.0.send(Cmd::Press);
     }
+    fn stay(&self) {
+        let _ = self.0.send(Cmd::Stay);
+    }
     fn leave(&self) {
         let _ = self.0.send(Cmd::Leave);
     }
@@ -153,9 +198,11 @@ impl Pointer for Overlay {
     }
 }
 
+/// So often what moves in the bar is drawn again. It is left out of captures, so nothing of ours takes it for a change on the screen.
+const BAR_STEP: Duration = Duration::from_millis(80);
 const RIPPLE: Duration = Duration::from_millis(260);
-/// So long it takes to the edge of the screen.
-const LEAVING: Duration = Duration::from_millis(380);
+/// So long it takes on its way home.
+const LEAVING: Duration = Duration::from_millis(450);
 
 /// The arrow in a square of 1 by 1, its tip at 0, 0.
 const ARROW: [(f32, f32); 4] = [(0.0, 0.0), (0.94, 0.4), (0.53, 0.53), (0.4, 0.94)];
@@ -295,14 +342,14 @@ impl Drop for Window {
 }
 
 /// The display with this point on it.
-fn display(at: (i32, i32)) -> [i32; 4] {
+pub fn display(at: (i32, i32)) -> [i32; 4] {
     let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST), &mut i) };
     [i.rcMonitor.left, i.rcMonitor.top, i.rcMonitor.right, i.rcMonitor.bottom]
 }
 
 /// The scaling of the display with this point on it.
-fn scaling(at: (i32, i32)) -> f32 {
+pub fn scaling(at: (i32, i32)) -> f32 {
     let (mut x, mut y) = (96, 96);
     let _ = unsafe { GetDpiForMonitor(MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y) };
     x as f32 / 96.0
@@ -312,24 +359,25 @@ fn scaling(at: (i32, i32)) -> f32 {
 struct Leaving(Instant, (i32, i32), (i32, i32));
 
 impl Leaving {
-    fn new(at: (i32, i32), size: f32) -> Self {
-        let (e, d) = nearest_edge(at, display(at));
-        let d = d + size.ceil() as i32 + 4;
-        Self(Instant::now(), at, (at.0 + e.0 * d, at.1 + e.1 * d))
+    fn new(at: (i32, i32)) -> Self {
+        Self(Instant::now(), at, home(display(at)))
     }
 
-    /// How far along, 0 to 1, and where that is. It starts slowly, as if it were let go.
+    /// How far along, 0 to 1, and where that is. It starts slowly and arrives slowly.
     fn now(&self) -> (f32, (i32, i32)) {
         let t = (self.0.elapsed().as_secs_f32() / LEAVING.as_secs_f32()).min(1.0);
-        let (s, a, b) = (t * t, self.1, self.2);
+        let (s, a, b) = (t * t * (3.0 - 2.0 * t), self.1, self.2);
         (t, (a.0 + ((b.0 - a.0) as f32 * s) as i32, a.1 + ((b.1 - a.1) as f32 * s) as i32))
     }
 }
 
 fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration, rx: Receiver<Cmd>) {
-    let (mut shown, mut busy, mut ripple, mut leaving) = (false, Instant::now(), None::<Instant>, None::<Leaving>);
+    let (mut shown, mut busy, mut ripple, mut leaving, mut stays) = (false, Instant::now(), None::<Instant>, None::<Leaving>, false);
+    let (mut bar, mut drawn) = (None::<Bar>, Instant::now());
+    let born = drawn;
     loop {
-        let wait = if ripple.is_some() || leaving.is_some() { 10 } else if shown { 100 } else { 400 };
+        let moves = bar.as_ref().is_some_and(|b| b.moves);
+        let wait = if ripple.is_some() || leaving.is_some() { 10 } else if moves { BAR_STEP.as_millis() as u64 } else if shown { 100 } else { 400 };
         let mut next = match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(c) => Some(c),
             Err(RecvTimeoutError::Timeout) => None,
@@ -349,14 +397,20 @@ fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration
                     busy = Instant::now();
                     ripple = Some(busy);
                 }
-                Cmd::Leave => leave = true,
+                Cmd::Stay => (stays, leave) = (true, false),
+                Cmd::Leave => (stays, leave) = (false, true),
                 Cmd::Bar(b) => {
                     if let Some(p) = &mut pill {
-                        stop.set(p.put(b.as_ref()));
+                        stop.set(p.put(b.as_ref(), born.elapsed()));
                     }
+                    (bar, drawn) = (b, Instant::now());
                 }
             }
             next = rx.try_recv().ok();
+        }
+        if let (Some(b), Some(p)) = (bar.as_ref().filter(|b| b.moves && drawn.elapsed() >= BAR_STEP), &mut pill) {
+            stop.set(p.put(Some(b), born.elapsed()));
+            drawn = Instant::now();
         }
         let mut m = MSG::default();
         while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -378,14 +432,14 @@ fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration
         if let Some(r) = r {
             ripple = ripple.filter(|_| r < 1.0);
         }
-        if shown && leaving.is_none() && (leave || busy.elapsed() > rest) {
-            leaving = Some(Leaving::new(w.at, w.size));
+        if shown && leaving.is_none() && (leave || !stays && busy.elapsed() > rest) {
+            leaving = Some(Leaving::new(w.at));
         }
         if let Some(l) = &leaving {
             let (t, at) = l.now();
             w.at = at;
-            // gone for the eye before it is over the edge, where another screen may begin
-            let _ = w.paint(r.filter(|r| *r < 1.0), (1.0 - t) * 2.5);
+            // it goes out as it arrives
+            let _ = w.paint(r.filter(|r| *r < 1.0), (1.0 - t) * 4.0);
             if t >= 1.0 {
                 w.hide();
                 (shown, leaving) = (false, None);
@@ -398,7 +452,7 @@ fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration
 
 impl Overlay {
     /// The window lives on its own thread until this value is dropped.
-    /// `size`: of the pointer in pixels at 100 % scaling. `rest`: so long after the last thing it did it goes by itself.
+    /// `size`: of the pointer in pixels at 100 % scaling. `rest`: so long after the last thing it did it goes by itself, unless a task is going on.
     pub fn start(stop: StopButton, size: u32, rest: Duration) -> Result<Self> {
         let ((tx, rx), (up_tx, up)) = (channel(), channel());
         std::thread::spawn(move || match Window::new(size, scaling((0, 0))) {
@@ -454,13 +508,23 @@ mod tests {
     }
 
     #[test]
-    fn it_leaves_over_the_nearest_edge_and_comes_back_from_there() {
+    fn it_goes_to_the_top_of_the_screen_and_comes_back_from_there() {
         let on = [0, 0, 1920, 1080];
-        assert_eq!(nearest_edge((1800, 500), on), ((1, 0), 120));
-        assert_eq!(way_in((1800, 500), on), (1920, 500));
-        assert_eq!(way_in((900, 60), on), (900, 0));
+        assert_eq!(home(on), (960, 24));
+        assert_eq!(home([-2560, 100, 0, 1540]), (-1280, 132), "a screen to the left");
+        assert_eq!(way_in((900, 60), on), (960, 24));
         assert_eq!(way_in((960, 540), on), (960, 120), "from the middle it is not brought in from far away");
-        assert_eq!(way_in((-1000, 500), [-1920, 0, 0, 1080]), (-1000, 80), "a screen to the left");
+        assert_eq!(way_in((960, 24), on), (960, 24));
+        // nothing to do for a while: it goes only if no task is going on
+        let tip = Tip::new(NoPointer, Duration::ZERO);
+        tip.at(3, 4);
+        assert_eq!(tip.get(), None);
+        tip.stay();
+        tip.at(3, 4);
+        assert_eq!(tip.get(), Some((3, 4)));
+        tip.leave();
+        tip.at(3, 4);
+        assert_eq!(tip.get(), None);
         let tip = Tip::default();
         tip.at(5, 6);
         assert_eq!(tip.get(), Some((5, 6)));

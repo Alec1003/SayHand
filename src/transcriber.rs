@@ -1,17 +1,19 @@
-//! Turns a recording into text, for whoever has no model that listens all the time: the user holds a key to talk, and what was said is
-//! written down as a whole once the key is let go.
+//! Turns a recording into text, for whoever has no model that listens all the time: a piece of speech between two pauses, or the whole of it.
 //!
 //! Two services are known. For another one (or for a program on this computer) `config::Api` gets a name for it, and `request` and `text`
 //! below say how it is asked and where in its answer the words are; everything else stays as it is.
-use crate::audio::RATE;
+use crate::audio::{RATE, peak};
 use crate::config::{Api, Transcribe, at};
 use crate::key::Key;
 use crate::ledger::Ledger;
 use crate::log::Log;
 use crate::level_meter::VOICE;
+use crate::write_along::Along;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// DeepSeek takes at most 120 seconds at a time. What is longer goes in pieces of at most this many samples.
 const PIECE: usize = 110 * RATE as usize;
@@ -26,8 +28,19 @@ const WORDS: usize = 5;
 const PATIENCE: Duration = Duration::from_secs(40);
 const AGAIN: Duration = Duration::from_millis(600);
 
-fn peak(v: &[i16]) -> f32 {
-    v.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0) as f32 / 32768.0
+/// Quieter than this is always quiet, whatever the room is like.
+const QUIET: f32 = 0.015;
+
+/// Something was said, and nobody has spoken for this long at the end.
+pub fn over(sound: &[i16], long: Duration) -> bool {
+    let grains: Vec<f32> = sound.chunks_exact(GRAIN).map(peak).collect();
+    let mut all = grains.clone();
+    all.sort_unstable_by(f32::total_cmp);
+    let at = |share: usize| all.get(all.len() * share / 100).copied().unwrap_or(0.0);
+    // a little more than the noise of the room, and far less than the voice
+    let quiet = (3.0 * at(10)).min(0.15 * at(95)).max(QUIET);
+    let silent = grains.iter().rev().take_while(|p| **p < quiet).count();
+    silent * 20 >= long.as_millis() as usize && grains.iter().filter(|p| **p >= quiet).count() >= WORDS
 }
 
 /// Whether there is anything in it but noise.
@@ -51,7 +64,7 @@ fn pieces(mut sound: &[i16]) -> Vec<&[i16]> {
 }
 
 /// What was written down of each piece, in one. Only between words of letters there has to be a space.
-fn join(all: Vec<String>) -> String {
+pub fn join(all: &[String]) -> String {
     all.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).fold(String::new(), |mut out, s| {
         let letters = |c: Option<char>| c.is_some_and(|c| c.is_ascii() && !c.is_whitespace());
         if letters(out.chars().last()) && letters(s.chars().next()) {
@@ -113,20 +126,43 @@ fn text(answer: &Value) -> Option<String> {
     Some(answer["text"].as_str()?.trim().into())
 }
 
+/// After so many failures in a row, and no success, nobody writes along any more: whatever stands between us and OpenAI does not let it through.
+const HOPELESS: u32 = 2;
+
 pub struct Transcriber {
     http: reqwest::Client,
     key: Key,
     to: Transcribe,
+    along: OnceLock<Along>,
+    failures: AtomicU32,
 }
 
 impl Transcriber {
     pub fn new(to: Transcribe, key: Key) -> Result<Self> {
-        Ok(Self { http: crate::vision::client()?, key, to })
+        Ok(Self { http: crate::vision::client()?, key, to, along: OnceLock::new(), failures: AtomicU32::new(0) })
+    }
+
+    pub fn api(&self) -> crate::config::Api {
+        self.to.api
     }
 
     /// Who does it.
     pub fn name(&self) -> String {
         format!("{} {}", self.to.api.name(), self.to.model)
+    }
+
+    /// Whoever writes down what is said while it is being said; None: there is only this one, who needs the pauses.
+    pub fn along(&self, ledger: &Ledger) -> Option<&Along> {
+        let there = !self.to.streaming_model.is_empty() && self.failures.load(Ordering::Relaxed) < HOPELESS;
+        there.then(|| self.along.get_or_init(|| Along::new(self.to.clone(), self.key.clone(), ledger.clone())))
+    }
+
+    pub fn went_along(&self, well: bool) {
+        // one that has worked before is only gone for a moment
+        match well {
+            true => self.failures.store(0, Ordering::Relaxed),
+            false => drop(self.failures.fetch_add(1, Ordering::Relaxed)),
+        }
     }
 
     /// Open the connection ahead of the first recording.
@@ -144,7 +180,7 @@ impl Transcriber {
         let seconds = sound.len() as f64 / RATE as f64;
         match went {
             Ok(t) => {
-                let t = join(t);
+                let t = join(&t);
                 log.ev("written_down", json!({"ms": ms, "seconds": seconds, "pieces": n, "by": self.name(), "text": log.private(&t)}));
                 Ok(t)
             }
@@ -154,6 +190,13 @@ impl Transcriber {
                 bail!("{e}")
             }
         }
+    }
+
+    /// What was said between two pauses, or why that is not known.
+    pub async fn piece(&self, sound: &[i16], ledger: &Ledger) -> Result<String, String> {
+        // whoever whispers makes no pauses
+        let all = pieces(sound).into_iter().map(|p| self.one(p, ledger));
+        futures_util::future::try_join_all(all).await.map(|t| join(&t)).map_err(|e| self.key.redact(&format!("{e:#}")))
     }
 
     async fn one(&self, sound: &[i16], ledger: &Ledger) -> Result<String> {
@@ -247,7 +290,7 @@ pub mod tests {
     }
 
     pub fn to(api: Api, url: &str) -> Transcribe {
-        Transcribe { api, model: "m1".into(), url: url.into(), key_env: String::new(), languages: vec!["zh".into(), "en".into()], keywords: vec!["记事本".into()], usd_per_hour: 3.6 }
+        Transcribe { api, model: "m1".into(), url: url.into(), key_env: String::new(), languages: vec!["zh".into(), "en".into()], keywords: vec!["记事本".into()], usd_per_hour: 3.6, streaming_model: String::new(), streaming_delay: "low".into(), streaming_usd_per_hour: 3.6 }
     }
 
     struct Desk {
@@ -286,6 +329,18 @@ pub mod tests {
     }
 
     #[test]
+    fn it_is_known_when_somebody_has_finished() {
+        let hum = |s: f64, loud: i16| (0..(s * S as f64) as usize).map(|i| if i % 2 == 0 { loud } else { -loud }).collect::<Vec<_>>();
+        let ms = Duration::from_millis;
+        for noise in [0, 150, 700] {
+            let sound = [speech(1.0), hum(0.5, noise), speech(1.0)].concat();
+            assert!(!over(&sound, ms(300)), "noise {noise}: in the middle of a word");
+            assert!(over(&[sound, hum(0.32, noise)].concat(), ms(300)), "noise {noise}");
+        }
+        assert!(!over(&hum(3.0, 150), ms(300)) && !over(&[], ms(300)), "nothing was said");
+    }
+
+    #[test]
     fn noise_is_no_speech() {
         assert!(!speaks(&[]) && !speaks(&vec![0; S]) && !speaks(&vec![100; S]) && speaks(&speech(0.4)));
         let mut knock = vec![0; S];
@@ -295,7 +350,7 @@ pub mod tests {
 
     #[test]
     fn pieces_are_put_together_as_they_are_written() {
-        let j = |v: &[&str]| join(v.iter().map(|s| s.to_string()).collect());
+        let j = |v: &[&str]| join(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(j(&["打开记事本，", " 然后写 hello", "world。", "", "好了"]), "打开记事本，然后写 hello world。好了");
     }
 

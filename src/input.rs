@@ -164,9 +164,25 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> bool {
     send(&[INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }])
 }
 
-fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
-    let ki = KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 };
+fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS, mark: usize) -> INPUT {
+    let ki = KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: mark };
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
+}
+
+fn pressed(vk: u16, down: bool, mark: usize) -> INPUT {
+    let mut f = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
+    if extended(vk) {
+        f |= KEYEVENTF_EXTENDEDKEY;
+    }
+    keyboard(vk, unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16, f, mark)
+}
+
+/// By this our own hook knows a key that was sent in the user's name and not by the executor.
+pub const USERS: usize = 0x5341_5948;
+
+/// Tell the program in front of keys that the user really pressed or let go, see `chord`.
+pub fn tell(keys: &[(u16, bool)]) -> bool {
+    send(&keys.iter().map(|&(vk, down)| pressed(vk, down, USERS)).collect::<Vec<_>>())
 }
 
 /// Absolute coordinates run from 0 to 65535 over the whole virtual desktop.
@@ -220,16 +236,11 @@ impl InputSink for RealInput {
         if down {
             self.held.push(vk);
         }
-        let mut f = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
-        if extended(vk) {
-            f |= KEYEVENTF_EXTENDEDKEY;
-        }
-        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
-        send(&[keyboard(vk, scan, f)])
+        send(&[pressed(vk, down, 0)])
     }
 
     fn unicode(&mut self, unit: u16) -> bool {
-        send(&[keyboard(0, unit, KEYEVENTF_UNICODE), keyboard(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)])
+        send(&[keyboard(0, unit, KEYEVENTF_UNICODE, 0), keyboard(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0)])
     }
 
     fn wheel(&mut self, delta: i32) -> bool {

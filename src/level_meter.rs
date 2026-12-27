@@ -68,6 +68,11 @@ impl Monitor {
         self.zeros = if peak < SILENT { self.zeros + 1 } else { 0 };
     }
 
+    /// Something as loud as a voice is there right now.
+    pub fn voice(&self) -> bool {
+        self.now >= VOICE
+    }
+
     pub fn heard(&mut self, text: &str, now: Instant) {
         self.caption += text;
         (self.caption_at, self.since, self.words, self.hinted) = (now, now, true, false);

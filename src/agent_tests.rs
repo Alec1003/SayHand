@@ -31,7 +31,8 @@ fn two_screens() -> Vec<crate::displays::Display> {
 
 fn rig(name: &str) -> Rig {
     let dir = std::env::temp_dir().join(format!("sayhand-agent-{name}-{}", std::process::id()));
-    let cfg = Config::default();
+    let mut cfg = Config::default();
+    cfg.provider.live = crate::config::GPT_LIVE.into();
     let log = Log::open(&dir, true).unwrap();
     let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0 }, Default::default()).unwrap();
     let key = Key::fake("test");
@@ -48,7 +49,7 @@ fn rig(name: &str) -> Rig {
         let r = |a: &annotate::Rf| crate::frame::Rect { x0: a[0] as i32, y0: a[1] as i32, x1: a[2] as i32 + 1, y1: a[3] as i32 + 1 };
         ours.set_ours(&areas.iter().map(r).collect::<Vec<_>>())
     });
-    let mut a = Agent::new(Parts { cfg, view: Arc::new(View::new(two_screens(), 0)), log, ledger, vision: Arc::new(vision), store, pages: Default::default(), generation, next: Default::default(), tip: Default::default(), jobs: jtx, tx, ink, opts, hearing });
+    let mut a = Agent::new(Parts { cfg, view: Arc::new(View::new(two_screens(), 0)), log, ledger, vision: Arc::new(vision), store, pages: Default::default(), generation, next: Default::default(), tip: Default::default(), jobs: jtx, tx, ink, opts, hearing, memory: None });
     a.greeted -= Duration::from_secs(10);
     let (audio_tx, _) = mpsc::unbounded_channel();
     a.session = Some(Session { id: 1, stop: None, audio_tx, _audio: None, _screen: None, up: true, sees: false, notes: mpsc::unbounded_channel().0 });
@@ -65,7 +66,7 @@ impl Rig {
         *self.a.flights.iter().rfind(|(_, f)| !f.quick && !f.used).expect("a request is in flight").0
     }
     fn reply(&mut self, id: u64, action: Action) {
-        self.a.on_model(id, (1920, 1080), ModelEv::Call { action, call: String::new() });
+        self.a.on_model(id, (1920, 1080), ModelEv::Call { action, call: String::new(), target: None });
     }
     fn done(&mut self, changed: bool) {
         // by then the answer is there completely
@@ -431,6 +432,25 @@ async fn the_newest_words_always_get_a_quick_question() {
     assert_eq!(quick, [full - 3, full]);
 }
 
+/// The one that hangs must not take the only place there is.
+#[tokio::test]
+async fn a_question_that_hangs_gets_a_twin_even_where_only_one_is_allowed() {
+    let mut r = rig("twin");
+    (r.a.cfg.model.quick, r.a.cfg.model.max_parallel) = (false, 1);
+    r.hear("点一下确定", 0.9, 0.9);
+    let id = r.flight();
+    r.hear("就是右边那个", 0.9, 0.9);
+    assert_eq!(r.a.flights.len(), 1, "one at a time");
+    let ago = Instant::now() - Duration::from_millis(r.a.cfg.model.hedge_ms + 100);
+    let f = r.a.flights.get_mut(&id).unwrap();
+    (f.t0, f.heard_of) = (ago, ago);
+    r.a.on_tick();
+    assert_eq!(r.a.flights.values().filter(|f| f.why == "hedge").count(), 1);
+    r.hear("快点", 0.9, 0.9);
+    r.a.on_tick();
+    assert_eq!(r.a.flights.len(), 2, "and no third one");
+}
+
 #[tokio::test]
 async fn irreversible_step_waits_for_a_clear_yes() {
     for (words, yes) in [("确认。", true), ("不确认", false), ("算了，不要发", false)] {
@@ -597,7 +617,7 @@ async fn what_the_model_notes_is_there_for_all_later_steps() {
         r.hands_done(true);
     };
     let long = "settings page has no such entry, not in the model list either; ruled out: settings, about page. next: the config file under the user folder, then the provider's web site";
-    step(&mut r, vec![Action::Click { x: 300, y: 400 }, Action::Task { name: Some("查推理强度".into()) }]);
+    step(&mut r, vec![Action::Click { x: 300, y: 400 }, Action::Task { name: Some("查推理强度".into()), lasting: false }]);
     step(&mut r, vec![Action::Hotkey { keys: "win+r".into() }, Action::TakeNote { text: long.into() }]);
     step(&mut r, vec![Action::Click { x: 900, y: 400 }]);
     let text = r.log();
@@ -674,7 +694,7 @@ async fn several_marks_of_one_answer_are_drawn_and_checked_once() {
     assert!(r.a.ink.watch.seen().settled_at.unwrap() < Instant::now());
     let text = r.a.marks_text(&r.a.store.latest().unwrap(), (1920, 1080));
     assert!(text.contains("\"t1\": white label on dark, line 1 \"先点这里\", from (520, 300) to ("), "{text}");
-    assert!(r.a.notes(REVIEW, None, false).contains("你的标注画好了"), "in the words of the user's own file");
+    assert!(r.a.notes(REVIEW, false, false).contains("你的标注画好了"), "in the words of the user's own file");
     // it finds something to correct, and sees what has become of that
     let id = r.flight();
     r.answers(id, vec![Action::MoveMark { id: "t1".into(), x: 520, y: 380 }]);
@@ -785,7 +805,7 @@ async fn a_click_of_the_user_brings_the_next_step() {
     r.a.store.push(f);
     assert_eq!(r.wait_for_question(), Some(CLICKED));
     assert_eq!(r.a.task.heard, "怎么改分辨率", "talk that was not meant for us is not sent");
-    assert!(r.a.notes(CLICKED, None, false).contains("用户刚才自己动了手"));
+    assert!(r.a.notes(CLICKED, false, false).contains("用户刚才自己动了手"));
     // the model is told which text a window may have opened under
     let hides = |r: &Rig, x0: i32| {
         let mut f = flat(1920, 1080, 200);
@@ -1104,7 +1124,7 @@ async fn drawing_on_and_on_is_only_pointed_out() {
     let mut r = rig("onandon");
     r.hear("画点什么，再点一下保存", 0.9, 0.9);
     for n in 0..ONLY_LOOKING as i32 + 4 {
-        assert_eq!(r.a.notes("next step", None, false).contains(&format!("你最近 {n} 次回答都没有动鼠标键盘")), n >= ONLY_LOOKING as i32, "{n}");
+        assert_eq!(r.a.notes("next step", false, false).contains(&format!("你最近 {n} 次回答都没有动鼠标键盘")), n >= ONLY_LOOKING as i32, "{n}");
         let id = r.flight();
         r.answers(id, vec![label("t", 100 + n, 100, "又一笔")]);
         assert_eq!(r.area("t")[0], 100 + n, "it is drawn all the same");
@@ -1120,29 +1140,7 @@ async fn drawing_on_and_on_is_only_pointed_out() {
     r.reply(id, Action::Click { x: 100, y: 100 });
     r.done(true);
     assert_eq!(r.presses(), ["click(100, 100)"]);
-    assert!(r.a.notes("next step", None, false).is_empty(), "a step is a new start");
-}
-
-#[tokio::test]
-async fn after_many_steps_without_a_word_the_model_hears_how_many_and_goes_on() {
-    let mut r = rig("limit");
-    r.a.cfg.session.check_steps = 3;
-    r.hear("把这些都点一遍", 0.9, 0.9);
-    let mut told = vec![];
-    for i in 0..10 {
-        let id = r.flight();
-        assert!(!r.a.flights[&id].think, "how much to think is not for us to say");
-        told.push(r.a.task.checked);
-        r.answers(id, vec![Action::Click { x: 100 + 100 * i, y: 500 }, Action::Click { x: 100 + 100 * i, y: 700 }]);
-        r.executor(Kind::Done { changed: true }, true);
-        assert_eq!(r.presses().len(), 2, "{i}");
-        r.executor(Kind::Done { changed: true }, false);
-    }
-    assert_eq!(told, [0, 0, 0, 3, 3, 3, 6, 6, 6, 9], "every three answers that did something");
-    assert_eq!(r.a.notes("next step", Some(9), false).trim(), "从用户上次对你说话到现在，你已经动手 9 次，过了 0 分钟。");
-    // whoever is spoken to knows that the user is there
-    r.hear("还有右边那几个", 0.9, 0.9);
-    assert_eq!((r.a.task.checked, r.a.task.spoken.1), (10, 10));
+    assert!(r.a.notes("next step", false, false).is_empty(), "a step is a new start");
 }
 
 #[tokio::test]
@@ -1159,7 +1157,7 @@ async fn silence_ends_no_task_that_has_a_name_or_was_taken_over() {
         r.answers(id, first);
         r
     };
-    let named = || Action::Task { name: Some("查申请方法".into()) };
+    let named = || Action::Task { name: Some("查申请方法".into()), lasting: false };
     let mut r = begin("silent-name", vec![named(), Action::Wait { on: WaitFor::User }]);
     // a word that was not for us does not stay
     r.a.on_heard("你吃了吗", 0);
@@ -1198,7 +1196,7 @@ async fn the_session_is_only_closed_when_nobody_is_there_and_nothing_is_going_on
     gone(&mut r);
     assert!(r.a.session.is_some(), "a question is on its way");
     let id = r.flight();
-    r.a.task.screen_waits = WAIT_LOOKS_BLIND;
+    r.a.task.screen_waits = WAIT_LOOKS_BLIND + 1;
     r.a.flights.retain(|&i, _| i == id);
     r.answers(id, vec![Action::Wait { on: WaitFor::Screen }]);
     assert!(r.a.task.waiting.is_some(), "without Live's vision too");
@@ -1482,7 +1480,7 @@ async fn a_long_wait_ends_when_live_sees_that_it_is_over() {
     assert!(r.a.session.is_some() && r.a.task.heard == "等它装完就打开" && r.asked().is_none());
     r.a.on_listen(ListenEv::Handed { think: false });
     assert_eq!(r.asked(), Some(WATCHED));
-    assert!(r.a.notes(WATCHED, None, false).contains("没有人说新的话"));
+    assert!(r.a.notes(WATCHED, false, false).contains("没有人说新的话"));
     let id = r.flight();
     r.answers(id, vec![Action::Click { x: 9, y: 9 }]);
     r.done(true);
@@ -1519,6 +1517,95 @@ async fn a_long_wait_has_a_net_and_an_end() {
     r.quiet_for(Duration::from_secs(3600));
     r.a.on_tick();
     assert_eq!((r.asked(), r.a.task.heard.as_str()), (Some("screen"), "等它装完就打开"));
+}
+
+#[tokio::test]
+async fn a_live_that_only_listens_waits_no_longer_than_one_that_watches() {
+    let mut r = rig("blind-net");
+    r.hear("等它装完就打开", 0.9, 0.9);
+    r.a.task.screen_waits = WAIT_LOOKS_BLIND;
+    r.wait_answer(WaitFor::Screen);
+    assert!(r.a.task.waiting.is_some());
+    r.quiet_for(WAIT_NET);
+    r.a.task.waiting.as_mut().unwrap().0 -= WAIT_NET;
+    r.screen(90);
+    std::thread::sleep(Duration::from_millis(1100));
+    r.a.on_tick();
+    assert_eq!(r.asked(), Some("screen"), "after five seconds, not after eighty");
+}
+
+/// In the middle of a long wait, some looks in.
+fn long_wait(name: &str) -> Rig {
+    let mut r = rig(name);
+    r.hear("等它导完就打开", 0.9, 0.9);
+    (r.a.task.screen_waits, r.a.task.silence_looks) = (WAIT_LOOKS_BLIND + 1, SILENCE_LOOKS);
+    r
+}
+
+#[tokio::test]
+async fn what_happens_while_the_model_still_thinks_is_not_lost() {
+    // the export ends right after the picture was taken, and the answer to that picture is to wait on
+    let mut r = long_wait("over-while-thinking");
+    r.screen(90);
+    r.wait_answer(WaitFor::Screen);
+    assert!(r.a.task.waiting.is_none(), "it is known already that the picture is out of date");
+    assert!(r.next_look() < 1000);
+    // the same once more: that quick look is only taken once, but then the screen stands still and is not what the model has seen
+    r.screen(10);
+    r.wait_answer(WaitFor::Screen);
+    assert!(r.a.task.waiting.is_some());
+    let t = Instant::now();
+    assert_eq!(r.wait_for_question(), Some("screen"));
+    assert!(t.elapsed() < Duration::from_millis(2200), "{:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn a_screen_that_has_come_to_rest_is_looked_at_soon() {
+    let mut r = long_wait("comes-to-rest");
+    r.wait_answer(WaitFor::Screen);
+    let waits = r.a.task.screen_waits;
+    assert!(r.a.task.waiting.is_some());
+    r.a.on_tick();
+    assert_eq!(r.asked(), None, "nothing has changed");
+    let look = |r: &mut Rig, v: u8| {
+        r.screen(v);
+        let t = Instant::now();
+        while r.asked().is_none() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+            r.a.on_tick();
+        }
+        assert_eq!(r.asked(), Some("screen"));
+        t.elapsed().as_millis()
+    };
+    let first = look(&mut r, 90);
+    assert!((1500..2100).contains(&first), "{first}");
+    r.wait_answer(WaitFor::Screen);
+    let second = look(&mut r, 10);
+    assert!((3000..3700).contains(&second), "it was for nothing, so it has to stand still for longer: {second}");
+    r.wait_answer(WaitFor::Screen);
+    assert_eq!(r.a.task.screen_waits, waits, "the net is no later for that");
+    // and after a step it begins from the start
+    r.a.task.stills = 9;
+    r.a.ask("screen");
+    let id = r.flight();
+    r.answers(id, vec![Action::Click { x: 9, y: 9 }]);
+    r.done(true);
+    assert_eq!((r.a.task.stills, r.a.task.screen_waits), (0, 0));
+}
+
+#[tokio::test]
+async fn talk_makes_the_pauses_of_a_wait_no_longer() {
+    let mut r = long_wait("talk-while-waiting");
+    let waits = r.a.task.screen_waits;
+    r.a.flights.clear();
+    for why in ["meanwhile", "silence", "meanwhile"] {
+        r.a.ask(why);
+        r.wait_answer(WaitFor::Screen);
+        assert!(r.a.task.waiting.is_some() && r.a.task.screen_waits == waits, "{why}");
+    }
+    r.a.ask("screen");
+    r.wait_answer(WaitFor::Screen);
+    assert_eq!(r.a.task.screen_waits, waits + 1);
 }
 
 #[tokio::test]
@@ -1761,6 +1848,7 @@ async fn a_look_right_away_takes_nothing_from_the_patience() {
 async fn words_after_forgotten_talk_are_new_whatever_their_length() {
     for new in ["这", "这个也点一下", "ab", "再点右边的那个按钮"] {
         let mut r = rig("forgotten");
+        r.a.cfg.live.open_task = false;
         r.hear("点一下左边", 0.9, 0.9);
         let id = r.flight();
         r.answers(id, vec![click(100, 100)]);
@@ -1869,7 +1957,7 @@ async fn one_answer_can_press_several_targets() {
     let id = r.flight();
     r.reply(id, click(100, 100));
     r.reply(id, click(300, 100));
-    r.reply(id, Action::Task { name: Some("点数字".into()) });
+    r.reply(id, Action::Task { name: Some("点数字".into()), lasting: false });
     assert_eq!(r.presses(), ["click(100, 100)"], "one after the other");
     assert_eq!(r.a.name.as_deref(), Some("点数字"), "the name is there at once");
     r.executor(Kind::Done { changed: true }, true);
@@ -2116,8 +2204,9 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: Option<
         still: ms(50),
         patience: ms(2000),
         store: r.a.store.clone(),
-        speed: crate::config::Speed::Balanced,
+        speed: crate::config::Speed::Fast,
         settle: Settle { first: ms(350), quiet: ms(150), max: ms(1500) },
+        stroke: ms(60),
         generation: r.a.generation.clone(),
         reserved: vec![],
         aimed: None,
@@ -2130,6 +2219,7 @@ async fn keypad_with(name: &str, per_answer: usize, session: bool, last: Option<
         follows: false,
         grip: Default::default(),
         search: false,
+        eager: false,
     };
     let tx = r.a.tx.clone();
     std::thread::spawn(move || executor.run(jobs, move |o| drop(tx.send(Ev::Executed(o)))));
@@ -2268,7 +2358,7 @@ impl Rig {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
             while let Ok(e) = self._ev.try_recv() {
-                if matches!(e, Ev::Model(..)) {
+                if matches!(e, Ev::Model(..) | Ev::Wishes(_)) {
                     self.a.on(e);
                 }
             }
@@ -2317,13 +2407,13 @@ fn rules(all: Vec<(&'static str, Vec<(&'static str, Value)>)>) -> impl Fn(&Value
     }
 }
 
-/// Two tasks and the way back: what the model would answer.
-fn daybreak() -> Vec<(&'static str, Vec<(&'static str, Value)>)> {
+/// Two tasks and the way back: what the model would answer. `open`: it hears everything until it says that a task is over.
+fn daybreak(open: bool) -> Vec<(&'static str, Vec<(&'static str, Value)>)> {
     let name = || ("task", json!({"name": "Daybreak 申请机制"}));
     vec![
         ("继续刚才那个", vec![name(), ("click", json!({"x": 500, "y": 300}))]),
         ("打开记事本", vec![("open_app", json!({"name": "记事本"}))]),
-        ("先别查这个", waits()),
+        ("先别查这个", if open { vec![("done", json!({}))] } else { waits() }),
         ("帮我查一下", vec![("click", json!({"x": 100, "y": 100})), name()]),
         ("The user has said nothing new", vec![("type_text", json!({"text": "daybreak"})), ("take_note", json!({"text": "官网没有申请入口，下一步看帮助中心"}))]),
         ("The user has said nothing new", vec![("click", json!({"x": 300, "y": 200}))]),
@@ -2334,10 +2424,11 @@ fn daybreak() -> Vec<(&'static str, Vec<(&'static str, Value)>)> {
 
 /// "帮我查一下…", "先别查这个", "打开记事本", "继续刚才那个". `cut`: the connection is lost before the last one.
 /// Returns the question that the last words led to.
-async fn there_and_back(name: &str, cut: bool) -> Value {
+async fn there_and_back(name: &str, cut: bool, open: bool) -> Value {
     const NAME: (&str, bool) = ("Daybreak 申请机制", true);
     let mut r = rig(name);
-    let mut asked = r.on_a_line(rules(daybreak())).await;
+    let mut asked = r.on_a_line(rules(daybreak(open))).await;
+    r.a.cfg.live.open_task = open;
     // one question for all words, or the script would be used up twice
     r.a.cfg.model.max_parallel = 1;
     r.a.on_tick();
@@ -2347,10 +2438,10 @@ async fn there_and_back(name: &str, cut: bool) -> Value {
     let did = r.until("the note", |r| r.a.task.steps.iter().any(|s| s.text.starts_with("take_note"))).await;
     assert_eq!(did, ["type_text(\"daybreak\")"]);
     assert_eq!(r.tag(), NAME, "it stays while the work goes on");
-    // stopping needs no answer of the model
     r.a.on_heard("先别查这个", 0);
     r.a.on_tick();
-    assert_eq!(r.tag(), ("", false));
+    assert!(r.a.halted, "stopping needs no answer of the model");
+    assert_eq!(r.tag(), if open { NAME } else { ("", false) }, "whether that is the end of it the model has to say if it hears everything");
     r.until("nothing more", |r| r.a.flights.is_empty() && r.a.tails.is_empty() && r.a.held.is_none()).await;
     assert_eq!(r.tag(), ("", false));
     let did = {
@@ -2375,7 +2466,8 @@ async fn there_and_back(name: &str, cut: bool) -> Value {
 
 #[tokio::test]
 async fn a_task_that_was_put_off_is_taken_up_again_with_its_name_and_notes() {
-    let q = there_and_back("back-to-it", false).await;
+    there_and_back("back-live-decides", false, false).await;
+    let q = there_and_back("back-to-it", false, true).await;
     assert!(q["previous_response_id"].is_string(), "the same conversation");
     let text = texts(&q);
     assert!(text.starts_with("The user says: 继续刚才那个") && !text.contains("Daybreak"), "only what is new: {text}");
@@ -2384,7 +2476,7 @@ async fn a_task_that_was_put_off_is_taken_up_again_with_its_name_and_notes() {
 
 #[tokio::test]
 async fn even_after_the_connection_was_lost() {
-    let q = there_and_back("back-cut", true).await;
+    let q = there_and_back("back-cut", true, true).await;
     assert!(q["previous_response_id"].is_null() && outputs(&q).is_empty(), "a new conversation");
     let text = texts(&q);
     for part in ["帮我查一下 OpenAI 的 Daybreak 的申请机制", "task(\"Daybreak 申请机制\")", "官网没有申请入口，下一步看帮助中心", "type_text(", "先别查这个", "open_app(\"记事本\")"] {
@@ -2439,6 +2531,7 @@ async fn a_broken_connection_costs_one_more_question_and_no_step() {
         ("点一下", vec![("click", json!({"x": 100, "y": 100}))]),
         ("The user has said nothing new", vec![]),
         ("click(180, 180) -> done", vec![("click", json!({"x": 300, "y": 100})), ("done", json!({}))]),
+        ("click(100, 100) -> done", vec![("click", json!({"x": 300, "y": 100})), ("done", json!({}))]),
     ]))
     .await;
     r.a.cfg.model.max_parallel = 1;
@@ -2467,7 +2560,8 @@ async fn a_long_conversation_is_begun_anew_without_its_pictures() {
     let (_, second) = (asked.recv().await.unwrap(), asked.recv().await.unwrap());
     assert!(second["previous_response_id"].is_null() && outputs(&second).is_empty());
     let text = texts(&second);
-    assert!(text.contains("点一下两边") && text.contains("click(180, 180) -> done") && text.contains("左边是设置"), "{text}");
+    // the place as the model wrote it, on a picture of 1067x600; it was pressed at (180, 180)
+    assert!(text.contains("点一下两边") && text.contains("click(100, 100) -> done") && text.contains("左边是设置"), "{text}");
 }
 
 #[tokio::test]
@@ -2568,6 +2662,10 @@ async fn the_model_hears_what_became_of_each_step_of_its_list() {
 
 #[path = "push_to_talk_tests.rs"]
 mod push_to_talk_tests;
+#[path = "open_mic_tests.rs"]
+mod open_mic_tests;
+#[path = "kept_tests.rs"]
+mod kept_tests;
 
 #[test]
 fn the_size_of_a_text_is_said_where_the_usual_one_is_far_off() {
@@ -2578,4 +2676,683 @@ fn the_size_of_a_text_is_said_where_the_usual_one_is_far_off() {
     assert!(said(3840, 2160, 1.0).contains("is 20 pixels high, and a Chinese character 9 wide"), "{}", said(3840, 2160, 1.0));
     assert!(said(1080, 1920, 1.0).contains("is 40 pixels high, and a Chinese character 18 wide"));
     assert!(said(5120, 1440, 1.0).contains("is 21 pixels high"));
+}
+
+// ---- a place that is watched ----
+
+fn with_a_box(v: u8) -> Frame {
+    let mut f = flat(1920, 1080, 200);
+    crate::frame::tests::paint(&mut f, crate::frame::Rect { x0: 600, y0: 300, x1: 700, y1: 360 }, v);
+    f
+}
+
+fn filming(name: &str) -> Rig {
+    let mut r = rig(name);
+    Arc::make_mut(&mut r.a.vision).case.film = true;
+    r.a.store.film();
+    r
+}
+
+fn film(r: &Rig) -> Option<crate::crops::Strip> {
+    r.a.film(&r.a.store.latest().unwrap(), (1920, 1080))
+}
+
+#[tokio::test]
+async fn what_a_step_brought_about_comes_with_the_next_picture() {
+    let mut r = filming("film-ahead");
+    r.hear("点一下保存，看看它提示了什么", 0.9, 0.9);
+    r.a.flights.retain(|_, f| !f.quick);
+    let id = r.flight();
+    assert!(film(&r).is_none(), "nobody has asked for it");
+    r.reply(id, Action::Watch { part: [560, 260, 760, 400] });
+    r.reply(id, Action::Click { x: 50, y: 50 });
+    assert_eq!(r.presses().last().map(String::as_str), Some("click(50, 50)"), "it is no step of its own");
+    for v in [30, 200] {
+        std::thread::sleep(Duration::from_millis(150));
+        r.a.store.push(with_a_box(v));
+    }
+    let f = film(&r).unwrap();
+    assert_eq!(f.looks, 2, "{}", f.text);
+    // where it will be need not be known
+    let everywhere = r.a.filmed.as_mut().unwrap();
+    let place = std::mem::replace(&mut everywhere.part, [(0, 0), (1920, 1080)]);
+    assert_eq!(film(&r).unwrap().looks, 2);
+    r.a.filmed.as_mut().unwrap().part = place;
+    assert!(f.text.starts_with("The place you wanted to watch, (540, 240) to (780, 420): the 2 looks it has had, from left to right: 1) "), "{}", f.text);
+    assert!(f.jpeg(85).unwrap().len() > 500);
+    // it is in no list of steps, for there is nothing to remember
+    assert!(!r.a.task.steps.iter().any(|s| s.text.contains("watch")));
+}
+
+#[tokio::test]
+async fn alone_it_shows_what_has_just_been() {
+    let mut r = filming("film-back");
+    r.hear("刚才闪过去的是什么", 0.9, 0.9);
+    r.a.flights.retain(|_, f| !f.quick);
+    let id = r.flight();
+    r.reply(id, Action::Watch { part: [560, 260, 760, 400] });
+    let f = film(&r).unwrap();
+    assert!(f.px.is_empty() && f.text.starts_with("In the part you wanted to watch nothing came and went during the last "), "{}", f.text);
+    // it was gone long before the picture the model has in front of it
+    for v in [30, 200] {
+        std::thread::sleep(Duration::from_millis(200));
+        r.a.store.push(with_a_box(v));
+    }
+    r.a.flights.get_mut(&id).unwrap().known.asked = Instant::now();
+    r.reply(id, Action::Watch { part: [0, 0, 1920, 1080] });
+    let f = film(&r).unwrap();
+    assert_eq!(f.looks, 2, "{}", f.text);
+    assert!(f.text.starts_with("Where something came and went in the part you wanted to watch, (") && f.from.0 < 700, "only the place itself: {} {:?}", f.text, f.from);
+    // something else far away, for which there is no room on the picture
+    let mut two = with_a_box(30);
+    crate::frame::tests::paint(&mut two, crate::frame::Rect { x0: 1750, y0: 950, x1: 1800, y1: 980 }, 30);
+    for f in [two, with_a_box(200)] {
+        std::thread::sleep(Duration::from_millis(200));
+        r.a.store.push(f);
+    }
+    let f = film(&r).unwrap();
+    assert!(f.from.0 < 700 && f.text.contains("Something came and went here too, not shown: (1728, 896) to (1856, 1024). Only to look at"), "{}", f.text);
+    let calls = vec![("c1".to_string(), "watch".to_string())];
+    r.a.on_model(id, (1920, 1080), ModelEv::End { ms: 1, usage: json!({}), usd: 0.0, tier: "fast".into(), calls, tokens: 0, place: None });
+    assert_eq!(r.asked(), Some("next step"), "the next picture comes at once");
+    assert!(r.a.filmed.is_none(), "it went along once, and without a conversation nothing else would end it");
+    // a tool nobody has switched on does nothing
+    let mut r = rig("film-off");
+    r.hear("刚才闪过去的是什么", 0.9, 0.9);
+    r.a.flights.retain(|_, f| !f.quick);
+    let id = r.flight();
+    r.reply(id, Action::Watch { part: [560, 260, 760, 400] });
+    assert!(r.a.filmed.is_none());
+}
+
+// ---- Live says which program to open ----
+
+fn opening(name: &str) -> Rig {
+    let mut r = rig(name);
+    let Hearing::Always { live, .. } = &mut r.a.hearing else { unreachable!() };
+    live.apps = Arc::new(vec!["记事本".into(), "计算器".into()]);
+    r
+}
+
+fn app(r: &mut Rig, name: &str, sure: f64) -> Vec<String> {
+    r.a.on_listen(ListenEv::App { name: name.into(), sure, addressed: 0.95 });
+    r.presses()
+}
+
+#[tokio::test]
+async fn a_program_is_opened_as_soon_as_live_is_sure() {
+    let mut r = opening("app");
+    r.a.on_heard("打开记事", 0);
+    r.a.on_decision(0.95, 0.1);
+    assert!(r.a.flights.is_empty(), "nobody else is asked about the words alone");
+    assert!(app(&mut r, "记事本", 0.5).is_empty(), "it may still be called something else");
+    r.a.on_heard("本", 0);
+    assert_eq!(app(&mut r, "记事本", 0.97), ["open_app(\"记事本\")"]);
+    r.hands_done(true);
+    assert_eq!(r.asked(), Some("next step"), "from there on it goes by the picture");
+    // it says so again with every word that follows
+    r.a.on_heard("。哦", 0);
+    assert!(app(&mut r, "记事本", 0.83).is_empty());
+    assert_eq!(r.a.task.steps.iter().filter(|s| s.text.starts_with("open_app")).count(), 1);
+}
+
+#[tokio::test]
+async fn an_answer_about_words_taken_back_opens_nothing() {
+    let mut r = opening("app-late");
+    r.a.on_heard("打开记事本", 0);
+    r.a.on_heard("，不对", 0);
+    assert!(app(&mut r, "记事本", 0.9).is_empty(), "it came after the user had changed their mind");
+    r.a.turned = Some(Instant::now() - LATE);
+    r.a.on_heard("，打开计算器", 0);
+    r.a.turned = r.a.turned.map(|t| t - LATE);
+    assert_eq!(app(&mut r, "计算器", 0.93), ["open_app(\"计算器\")"]);
+    // while something is being done, the next picture decides
+    assert!(app(&mut r, "记事本", 0.99).is_empty());
+    r.hands_done(true);
+    assert!(app(&mut r, "记事本", 0.99).is_empty());
+}
+
+#[tokio::test]
+async fn where_live_is_in_doubt_the_quick_question_is_asked() {
+    let mut r = opening("app-doubt");
+    let quick = |r: &Rig| r.a.flights.values().filter(|f| f.quick).count();
+    r.a.on_heard("再打开计算", 0);
+    assert!(app(&mut r, "计算器", 0.63).is_empty());
+    r.a.on_decision(0.99, 0.1);
+    assert_eq!(quick(&r), 1, "the words alone say it more clearly than the whole conversation");
+    r.a.on_heard("器，然后", 0);
+    r.a.on_decision(0.99, 0.1);
+    assert_eq!(quick(&r), 1, "the doubt was about those words only");
+    // the answer of the quick question opens it, and then nobody else does
+    let id = r.a.flights.iter().find(|(_, f)| f.quick).map(|(id, _)| *id).unwrap();
+    r.reply(id, Action::OpenApp { name: "计算器".into() });
+    assert_eq!(r.presses(), ["open_app(\"计算器\")"]);
+    r.hands_done(true);
+    assert!(app(&mut r, "计算器", 0.95).is_empty(), "it is open already");
+    assert_eq!(r.a.task.steps.iter().filter(|s| s.text.starts_with("open_app")).count(), 1);
+}
+
+#[tokio::test]
+async fn talk_and_a_live_that_is_not_asked_open_nothing() {
+    let mut r = opening("app-talk");
+    r.a.on_heard("他说打开计算器就行", 0);
+    r.a.on_listen(ListenEv::App { name: "计算器".into(), sure: 0.95, addressed: 0.3 });
+    assert!(r.presses().is_empty() && r.a.task.named.is_empty());
+    let mut r = rig("app-off");
+    r.a.on_heard("打开计算器", 0);
+    assert!(app(&mut r, "计算器", 0.99).is_empty());
+    r.a.on_decision(0.95, 0.1);
+    assert!(r.a.flights.values().any(|f| f.quick), "the quick question is there as before");
+}
+
+// ---- while a task is going on, the model hears everything ----
+
+/// People talk: Live does not take it for a request.
+const TALK: f64 = 0.06;
+
+fn by_task(name: &str) -> Rig {
+    let mut r = rig(name);
+    r.a.cfg.live.open_task = true;
+    r
+}
+
+fn named(name: &str) -> Action {
+    Action::Task { name: Some(name.into()), lasting: false }
+}
+
+/// "I read, you draw": the model has given it a name and said yes, and has found its own words well placed.
+fn agreed(name: &str, open_task: bool) -> Rig {
+    let mut r = rig(name);
+    r.a.cfg.live.open_task = open_task;
+    r.hear("我来念稿子，你跟着画", 0.9, 0.9);
+    r.a.flights.retain(|_, f| !f.quick);
+    let id = r.flight();
+    r.answers(id, vec![named("配合讲解"), say_so("好，你念吧", false), Action::Wait { on: WaitFor::User }]);
+    assert_eq!(r.follow_until_asked(), Some("review"));
+    let id = r.flight();
+    r.answers(id, vec![Action::Done]);
+    // the pause before he begins
+    r.a.task.last_heard -= Duration::from_secs(5);
+    r.a.task.silence_looks = SILENCE_LOOKS;
+    r
+}
+
+impl Rig {
+    /// Somebody says something after two seconds without a word.
+    fn talk(&mut self, text: &str) {
+        self.a.task.last_heard -= Duration::from_secs(2);
+        self.hear(text, TALK, 0.9);
+    }
+    /// People talk for so long, and the model finds every time that it is not meant.
+    fn chat(&mut self, s: u64) {
+        // so many questions reach the limit of the rig
+        self.a.ledger = Ledger::open(&self.dir.join("costs.jsonl"), Budget { daily_usd: 0.0, total_usd: 0.0 }, Default::default()).unwrap();
+        for _ in 0..s / 2 {
+            self.talk("他们家的面还不错");
+            self.a.task.last_heard -= Duration::from_millis(10);
+            later_on(self, 1000);
+            if self.asked().is_some() {
+                self.wait_answer(WaitFor::User);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_was_agreed_on_goes_on_with_words_that_are_no_request() {
+    let mut r = agreed("task-script", true);
+    assert!(r.a.task.finished.is_none() && r.a.open(), "that its marks are fine does not end what was agreed on");
+    assert_eq!(r.a.bar().map(|b| b.text).as_deref(), Some("配合讲解"), "the user sees that it is still listening");
+    r.talk("大模型一次只写一个字，");
+    assert_eq!(r.asked(), None, "a moment for the next words");
+    later_on(&mut r, 1000);
+    assert_eq!(r.asked(), Some("meanwhile"));
+    // it draws along
+    let id = r.flight();
+    r.answers(id, vec![draw("one", Pen::Box, &[(100, 100), (300, 200)]), Action::Wait { on: WaitFor::User }]);
+    assert!(r.marks().contains(&"one".to_string()));
+    r.a.look = None;
+    // a sentence that ends before the second is over is looked at in the pause after it
+    r.talk("写完再把它放回去接着写。");
+    r.a.task.last_heard -= Duration::from_millis(400);
+    later_on(&mut r, 1000);
+    assert_eq!(r.asked(), None, "not twice within the same pause");
+    r.silence(750);
+    assert_eq!(r.asked(), Some("silence"));
+    r.wait_answer(WaitFor::User);
+    r.silence(1600);
+    assert_eq!(r.asked(), None, "it has been looked at");
+    // having nothing to do for one sentence is not the end
+    r.talk("这就是为什么它越写越慢。");
+    later_on(&mut r, 1000);
+    assert_eq!(r.asked(), Some("meanwhile"));
+    // and what it drew for stays known, whatever Live thought of it
+    r.a.forget_talk();
+    assert!(r.log().contains("大模型一次只写一个字") && !r.log().contains("越写越慢"), "{}", r.log());
+
+    let mut r = agreed("task-script-off", false);
+    r.talk("大模型一次只写一个字，");
+    later_on(&mut r, 5000);
+    r.silence(750);
+    assert_eq!(r.asked(), None, "as it was: Live alone decides");
+}
+
+#[tokio::test]
+async fn words_a_live_connection_later_are_still_part_of_it() {
+    let mut r = agreed("task-reconnect", true);
+    r.a.on_listen(ListenEv::Down { error: None });
+    assert!(r.a.session.is_none());
+    let (audio_tx, _) = mpsc::unbounded_channel();
+    r.a.session = Some(Session { id: 2, stop: None, audio_tx, _audio: None, _screen: None, up: true, sees: false, notes: mpsc::unbounded_channel().0 });
+    r.talk("然后是第二步，");
+    later_on(&mut r, 1000);
+    assert_eq!(r.asked(), Some("meanwhile"));
+}
+
+#[tokio::test]
+async fn once_it_is_done_other_talk_starts_nothing() {
+    let mut r = by_task("task-done");
+    r.hear("打开记事本", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, Action::OpenApp { name: "记事本".into() });
+    r.done(true);
+    assert!(r.a.open());
+    r.a.flights.retain(|_, f| !f.quick);
+    let id = r.flight();
+    r.answers(id, vec![Action::Done]);
+    assert!(r.a.task.finished.is_some() && !r.a.open());
+    for _ in 0..5 {
+        r.talk("晚上吃什么");
+        later_on(&mut r, 5000);
+        r.silence(1600);
+        assert!(r.a.flights.is_empty() && r.a.bar().is_none());
+    }
+    assert!(r.a.task.finished.is_some(), "it is over, whatever is said in the room");
+    // the next request is one again
+    r.hear("再打开计算器", 0.9, 0.9);
+    assert_eq!(r.asked(), Some("speech"));
+    assert!(r.a.task.finished.is_none() && r.a.open());
+}
+
+#[tokio::test]
+async fn it_can_end_while_everybody_goes_on_talking() {
+    let mut r = agreed("task-end-talk", true);
+    r.talk("好我念完了");
+    later_on(&mut r, 1000);
+    let id = r.flight();
+    r.talk("中午吃什么");
+    r.answers(id, vec![Action::Done]);
+    assert!(r.a.task.finished.is_some(), "newer words that are not for us do not keep it going");
+    assert_eq!(r.a.bar(), None);
+    // the verdict on the last words comes later: they were for us
+    r.a.on_decision(0.9, 0.9);
+    assert_eq!(r.asked(), Some("speech"));
+    assert!(r.a.task.finished.is_none());
+
+    // words nobody has judged yet may be for us, so the answer that did not know them ends nothing
+    let mut r = agreed("task-end-more", true);
+    r.talk("好我念完了");
+    later_on(&mut r, 1000);
+    let id = r.flight();
+    r.a.on_heard("把图都擦掉", 0);
+    r.answers(id, vec![Action::Done]);
+    assert!(r.a.task.finished.is_none());
+    r.a.on_decision(0.9, 0.9);
+    assert_eq!(r.asked(), Some("speech"));
+}
+
+#[tokio::test]
+async fn stopping_it_ends_the_task() {
+    for (i, stop) in ["说停", "连按 Esc", "停止按钮"].into_iter().enumerate() {
+        let mut r = agreed(&format!("task-stop-{i}"), true);
+        match i {
+            0 => {
+                r.a.task.last_heard -= Duration::from_secs(2);
+                r.hear("停下", 0.9, 0.2);
+                r.silence(500);
+            }
+            1 => r.a.on_guard(GuardEv::Stop),
+            _ => r.a.on_guard(GuardEv::Halt),
+        }
+        r.a.deaf_until = Instant::now();
+        assert!(!r.a.open() && r.a.task.steps.is_empty() && r.a.bar().is_none(), "{stop}");
+        r.talk("第二部分讲的是记忆，");
+        later_on(&mut r, 5000);
+        r.silence(1600);
+        assert!(r.a.flights.is_empty(), "{stop}");
+    }
+}
+
+#[tokio::test]
+async fn a_task_nobody_ended_does_not_listen_for_ever() {
+    // with a name: Live decides again, but the task is still there
+    let mut r = agreed("task-forgot", true);
+    r.chat(100);
+    assert!(r.a.open());
+    let note = r.a.notes("meanwhile", false, false);
+    assert!(note.contains("没有 done") && note.contains(" 100 秒"), "it is reminded in between: {note}");
+    r.chat(30);
+    assert!(!r.a.open() && r.asked().is_none());
+    r.silence(3100);
+    assert!(r.a.name.is_some() && r.a.bar().is_none(), "nobody has said that it is over");
+    r.talk("他们家的面还不错");
+    later_on(&mut r, 5000);
+    assert_eq!(r.asked(), None);
+    r.hear("接着刚才的，画下一步", 0.9, 0.9);
+    assert_eq!(r.asked(), Some("speech"));
+    assert!(r.a.open(), "and from here on it hears everything again");
+    r.wait_answer(WaitFor::User);
+    r.talk("第二步是把它放回去，");
+    later_on(&mut r, 1000);
+    assert_eq!(r.asked(), Some("meanwhile"));
+
+    // without one it is over
+    let mut r = by_task("task-forgot-small");
+    r.hear("点一下保存", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, click(9, 9));
+    r.done(true);
+    r.wait_answer(WaitFor::User);
+    r.chat(130);
+    r.silence(3100);
+    assert!(r.a.task.steps.is_empty() && !r.a.task.engaged, "the next request begins a new task");
+
+    // 0: never
+    let mut r = agreed("task-forgot-never", true);
+    r.a.cfg.live.task_talk_s = 0;
+    r.chat(400);
+    assert!(r.a.open() && !r.a.notes("meanwhile", false, false).contains("没有 done"));
+}
+
+#[tokio::test]
+async fn whatever_the_model_does_shows_that_it_is_still_needed() {
+    let mut r = agreed("task-needed", true);
+    for i in 0..4 {
+        r.chat(100);
+        assert!(r.a.open(), "{i}");
+        r.talk("这里画个箭头连过去");
+        later_on(&mut r, 1000);
+        let id = r.flight();
+        r.answers(id, vec![draw("a", Pen::Arrow, &[(100, 100), (300 + i, 200)]), Action::Wait { on: WaitFor::User }]);
+        r.a.look = None;
+    }
+}
+
+#[tokio::test]
+async fn a_long_silence_ends_what_has_no_name_first() {
+    let mut r = agreed("task-quiet", true);
+    r.quiet_for(Duration::from_secs(300));
+    r.a.on_tick();
+    assert!(r.a.open(), "he may be looking something up");
+    r.talk("好，接着讲第二部分，");
+    later_on(&mut r, 1000);
+    assert_eq!(r.asked(), Some("meanwhile"));
+    r.wait_answer(WaitFor::User);
+    // after half an hour with neither a word nor a touch nobody is there any more, whatever was agreed on
+    r.quiet_for(Duration::from_secs(1700));
+    r.a.on_tick();
+    assert!(r.a.open(), "the model itself has said that it is his turn");
+    r.talk("好了，登录上了，");
+    later_on(&mut r, 1000);
+    // it neither goes on nor says what it is waiting for
+    let id = r.flight();
+    r.answers(id, vec![say_so("看到了", false)]);
+    (r.a.look, r.a.task.resting) = (None, false);
+    r.a.drop_flights(|_| true);
+    r.quiet_for(Duration::from_secs(601));
+    r.a.on_tick();
+    assert!(!r.a.open() && r.a.name.is_some());
+    r.talk("喂，你到哪了");
+    later_on(&mut r, 5000);
+    assert_eq!(r.asked(), None);
+
+    let mut r = by_task("task-quiet-small");
+    r.hear("点一下保存", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, click(9, 9));
+    r.done(true);
+    r.wait_answer(WaitFor::User);
+    r.quiet_for(Duration::from_secs(46));
+    r.a.on_tick();
+    assert!(r.a.task.steps.is_empty());
+}
+
+/// "Listen to the meeting, and when it is my turn write down what I could say."
+#[tokio::test]
+async fn what_was_agreed_on_for_good_ends_only_when_somebody_says_so() {
+    let mut r = agreed("task-lasting", true);
+    r.talk("一会儿到我发言的时候，帮我写要说的话");
+    later_on(&mut r, 1000);
+    let id = r.flight();
+    r.answers(id, vec![Action::Task { name: Some("陪同会议".into()), lasting: true }, Action::Wait { on: WaitFor::User }]);
+    r.chat(600);
+    r.silence(3100);
+    assert!(r.a.open(), "the others talk for ten minutes, and nothing is to be done yet");
+    assert!(r.a.notes("meanwhile", false, false).contains("没说结束就还在进行"), "but it is asked whether that is still so");
+    r.a.drop_flights(|_| true);
+    r.quiet_for(Duration::from_secs(1700));
+    r.a.on_tick();
+    assert!(r.a.open() && r.a.flights.is_empty());
+    assert_eq!(r.a.bar().map(|b| b.text).as_deref(), Some("陪同会议"));
+    // the name goes for something small in between; what was agreed on does not
+    r.talk("现在请他来讲讲");
+    later_on(&mut r, 1000);
+    let id = r.flight();
+    r.answers(id, vec![Action::Task { name: None, lasting: false }, Action::Wait { on: WaitFor::User }]);
+    assert!(r.a.task.lasting);
+    r.talk("好，会开完了，不用了");
+    later_on(&mut r, 1000);
+    let id = r.flight();
+    r.answers(id, vec![Action::Done]);
+    assert!(!r.a.open() && !r.a.task.lasting && r.a.bar().is_none());
+}
+
+/// The user clicks something in between, and says nothing.
+#[tokio::test]
+async fn it_goes_on_by_itself_once_the_user_keeps_still() {
+    let mut r = rig("carry-on");
+    r.a.cfg.model.quick = false;
+    let still = |r: &mut Rig, s: u64| {
+        r.a.touch -= Duration::from_secs(s);
+        r.silence(5000);
+        r.asked()
+    };
+    let grabs = |r: &mut Rig| {
+        r.a.on_guard(GuardEv::Takeover(Touch::Button));
+        r.executor(Kind::Aborted { typed: 0 }, false);
+        r.presses();
+        assert!(r.a.paused.is_some());
+    };
+    r.hear("打开设置里的声音", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, click(500, 500));
+    grabs(&mut r);
+    r.a.show_bar();
+    assert_eq!(r.tag(), ("执行中", true), "the task is not over");
+    assert_eq!(still(&mut r, 2), None);
+    r.a.on_guard(GuardEv::Takeover(Touch::Key));
+    assert_eq!(still(&mut r, 2), None, "they are still at it");
+    r.a.touch -= Duration::from_secs(2);
+    r.silence(100);
+    assert_eq!(r.asked(), None, "they are saying something");
+    r.silence(5000);
+    assert_eq!((r.asked(), r.a.paused.is_none()), (Some(HANDS_OFF), true));
+    assert!(r.a.notes(HANDS_OFF, false, false).contains("停手 4 秒"), "{}", r.a.notes(HANDS_OFF, false, false));
+    // whoever does it again has something to do there
+    let id = r.flight();
+    r.reply(id, click(300, 300));
+    grabs(&mut r);
+    assert_eq!(still(&mut r, 4), None);
+    assert_eq!(still(&mut r, 2), Some(HANDS_OFF));
+    // they are busy with something else: now it waits for them, and their clicks are no matter
+    r.wait_answer(WaitFor::User);
+    r.a.on_guard(GuardEv::Takeover(Touch::Button));
+    assert!(r.a.paused.is_none());
+    assert_eq!(still(&mut r, 60), None);
+    r.hear("继续", 0.9, 0.9);
+    assert_eq!((r.asked(), r.a.task.taken), (Some("speech"), 0));
+}
+
+/// Where the pointer is told to stay or to go.
+#[derive(Clone, Default)]
+struct Told(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+impl crate::overlay::Pointer for Told {
+    fn at(&self, _: i32, _: i32) {}
+    fn press(&self) {}
+    fn stay(&self) {
+        self.0.lock().unwrap().push("stay");
+    }
+    fn leave(&self) {
+        self.0.lock().unwrap().push("leave");
+    }
+}
+
+#[tokio::test]
+async fn the_pointer_goes_only_when_the_task_is_over() {
+    let begin = |name: &str| {
+        let mut r = rig(name);
+        r.a.cfg.model.quick = false;
+        let told = Told::default();
+        r.a.tip = Tip::new(told.clone(), Duration::from_secs(4));
+        r.hear("打开设置里的声音", 0.9, 0.9);
+        r.a.show_bar();
+        assert!(told.0.lock().unwrap().is_empty(), "nothing is done yet");
+        let id = r.flight();
+        r.reply(id, click(500, 500));
+        r.a.show_bar();
+        assert_eq!(*told.0.lock().unwrap(), ["stay"]);
+        (r, told)
+    };
+    let mut r = begin("pointer-stays");
+    let same = |r: &mut (Rig, Told), n: usize, when: &str| {
+        r.0.a.show_bar();
+        assert_eq!(r.1.0.lock().unwrap().len(), n, "{when}");
+    };
+    r.0.a.on_guard(GuardEv::Takeover(Touch::Button));
+    r.0.executor(Kind::Aborted { typed: 0 }, false);
+    r.0.presses();
+    same(&mut r, 1, "the user has the mouse");
+    r.0.a.touch -= Duration::from_secs(5);
+    r.0.silence(5000);
+    r.0.wait_answer(WaitFor::Screen);
+    same(&mut r, 1, "it waits for the screen");
+    r.0.a.ask("screen");
+    r.0.wait_answer(WaitFor::User);
+    same(&mut r, 1, "it waits for the user");
+    r.0.hear("好了", 0.9, 0.9);
+    let id = r.0.flight();
+    r.0.answers(id, vec![Action::Done]);
+    r.0.a.show_bar();
+    assert_eq!(*r.1.0.lock().unwrap(), ["stay", "leave"]);
+    let mut r = begin("pointer-stopped");
+    r.0.a.on_guard(GuardEv::Halt);
+    r.0.a.show_bar();
+    assert_eq!(*r.1.0.lock().unwrap(), ["stay", "leave"]);
+}
+
+#[tokio::test]
+async fn whoever_stopped_it_or_wants_to_be_asked_is_not_carried_along() {
+    for case in ["stop", "off", "enough"] {
+        let mut r = rig(&format!("carry-on-{case}"));
+        r.a.cfg.model.quick = false;
+        r.a.cfg.session.go_on_s = if case == "off" { 0.0 } else { 3.0 };
+        r.hear("打开设置里的声音", 0.9, 0.9);
+        let id = r.flight();
+        r.reply(id, click(500, 500));
+        r.a.on_guard(GuardEv::Takeover(Touch::Button));
+        r.executor(Kind::Aborted { typed: 0 }, false);
+        r.presses();
+        match case {
+            "stop" => r.a.on_guard(GuardEv::Halt),
+            "off" => {
+                r.a.show_bar();
+                assert_eq!(r.tag(), ("", false));
+            }
+            _ => {
+                r.a.paused.as_mut().unwrap().0 -= Duration::from_secs(2);
+                r.hear("不用了", 0.9, 0.9);
+                let id = r.flight();
+                r.answers(id, vec![Action::Done]);
+            }
+        }
+        r.a.touch -= Duration::from_secs(30);
+        r.silence(5000);
+        assert!(!r.log().contains("\"itself\"") && r.asked() != Some(HANDS_OFF), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn talk_live_let_in_by_mistake_opens_nothing() {
+    let mut r = by_task("task-mistake");
+    r.hear("他让我把那个打开看看", 0.7, 0.7);
+    r.wait_answer(WaitFor::User);
+    assert!(!r.a.open(), "the model has not taken anything up");
+    r.talk("后来呢");
+    later_on(&mut r, 5000);
+    assert_eq!(r.asked(), None);
+}
+
+/// Seen in a real run: he read, clicked something himself, and from then on nothing of what he read was heard.
+#[tokio::test]
+async fn it_draws_along_while_the_user_has_the_mouse_but_presses_nothing() {
+    let mut r = agreed("task-mouse", true);
+    r.talk("先打开设置，");
+    later_on(&mut r, 1000);
+    let id = r.flight();
+    r.reply(id, click(500, 500));
+    r.a.on_guard(GuardEv::Takeover(Touch::Button));
+    r.executor(Kind::Aborted { typed: 0 }, false);
+    assert!(r.a.paused.is_some());
+    r.presses();
+    r.a.on_tick();
+    assert_eq!(r.asked(), None, "nothing without new words");
+    r.talk("然后看左边这一栏，");
+    later_on(&mut r, 1000);
+    assert_eq!(r.asked(), Some("meanwhile"));
+    assert!(r.a.notes("meanwhile", false, false).contains("只能画和写"));
+    let id = r.flight();
+    r.answers(id, vec![draw("left", Pen::Box, &[(10, 100), (200, 900)]), click(100, 300), Action::Wait { on: WaitFor::User }]);
+    assert!(r.marks().contains(&"left".to_string()) && r.presses().is_empty() && r.a.paused.is_some());
+    r.a.look = None;
+    // it is told to go on
+    r.a.paused.as_mut().unwrap().0 -= Duration::from_secs(5);
+    r.hear("你来点", 0.9, 0.9);
+    assert_eq!((r.asked(), r.a.paused.is_none()), (Some("speech"), true));
+}
+
+#[tokio::test]
+async fn a_question_before_a_risky_step_is_not_answered_by_talk() {
+    let mut r = agreed("task-confirm", true);
+    r.talk("最后把这封信发出去，");
+    later_on(&mut r, 1000);
+    let id = r.flight();
+    r.answers(id, vec![Action::AskConfirm { what: "发送邮件".into() }]);
+    r.talk("发送以后对方就能看到了，");
+    later_on(&mut r, 5000);
+    r.silence(1600);
+    assert!(r.a.confirm.is_some() && r.asked().is_none());
+}
+
+/// "Right" in the middle of a text that is read out is for the model to understand; after something small it ends the task as ever.
+#[tokio::test]
+async fn well_then_ends_only_what_has_no_name() {
+    let mut r = agreed("task-well", true);
+    r.talk("好了");
+    r.silence(500);
+    assert!(r.a.open());
+    r.silence(750);
+    assert_eq!(r.asked(), Some("silence"));
+    // and neither does a word that turns a request around take the name away
+    r.talk("这不是记忆，");
+    assert!(r.a.name.is_some());
+    let mut r = by_task("task-well-small");
+    r.hear("点一下保存", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, click(9, 9));
+    r.done(true);
+    r.wait_answer(WaitFor::User);
+    r.talk("好了");
+    r.silence(500);
+    assert!(r.a.task.steps.is_empty());
 }

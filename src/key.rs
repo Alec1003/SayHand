@@ -1,8 +1,8 @@
-//! API keys: the environment of the process, then the user's environment in the registry, then a .env file beside the settings.
-//! A key lives only in memory. The type has no Debug/Display, so it cannot end up in a log by accident.
+//! API keys: the one entered in the settings window, then the environment of the process, then the user's environment in the registry, then a
+//! .env file beside the settings. A key lives only in memory. The type has no Debug/Display, so it cannot end up in a log by accident.
 use anyhow::{Context, Result, bail};
 use reqwest::header::HeaderValue;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::{HSTRING, w};
 
@@ -12,6 +12,11 @@ pub struct Key(String);
 impl Key {
     /// `name`: the variable it is in. `env_file`: where to look for it last; the file may be missing.
     pub fn load(name: &str, env_file: &Path) -> Result<Self> {
+        match Safe::usual().and_then(|s| s.get(name)) {
+            Some(v) if v.is_empty() => bail!("{name} 已在设置中断开"),
+            Some(v) => return Self::from(name, &v),
+            None => {}
+        }
         let set = |v: &String| !v.trim().is_empty();
         let found = match std::env::var(name).ok().filter(set).or_else(|| from_registry(name).filter(set)) {
             Some(v) => Some(v),
@@ -21,7 +26,7 @@ impl Key {
         Self::from(name, &found.with_context(|| format!("缺少 {name}：设置同名环境变量，或写入 {}", env_file.display()))?)
     }
 
-    fn from(name: &str, s: &str) -> Result<Self> {
+    pub fn from(name: &str, s: &str) -> Result<Self> {
         let s = s.trim();
         // something else was on the clipboard, or the name of another variable is in the settings
         if s.is_empty() || !s.chars().all(|c| c.is_ascii_graphic()) {
@@ -45,6 +50,43 @@ impl Key {
     #[cfg(test)]
     pub fn fake(s: &str) -> Self {
         Self(s.into())
+    }
+}
+
+/// The keys entered in the settings window, each in a file of its own that only this Windows user on this machine can read.
+pub struct Safe(PathBuf);
+
+impl Safe {
+    pub fn usual() -> Option<Self> {
+        Some(Self(PathBuf::from(std::env::var_os("USERPROFILE")?).join(concat!(".", env!("CARGO_PKG_NAME")))))
+    }
+
+    /// Other things that belong to the user and not to one version of the program are here as well.
+    pub fn folder(&self) -> &Path {
+        &self.0
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(format!("{name}.dat"))
+    }
+
+    /// Empty: the user does not want this key any more, wherever else it is.
+    pub fn get(&self, name: &str) -> Option<String> {
+        let sealed = std::fs::read(self.file(name)).ok()?;
+        String::from_utf8(crate::wincrypt::unseal(&sealed).ok()?).ok()
+    }
+
+    pub fn put(&self, name: &str, key: &str) -> Result<()> {
+        std::fs::create_dir_all(&self.0)?;
+        let part = self.file(name).with_extension("part");
+        std::fs::write(&part, crate::wincrypt::seal(key.trim().as_bytes())?)?;
+        std::fs::rename(&part, self.file(name)).with_context(|| format!("无法写入 {}", self.file(name).display()))
+    }
+
+    /// Forget it. If it is somewhere else as well, that one does not count either.
+    pub fn cut(&self, name: &str, env_file: &Path) -> Result<()> {
+        let _ = std::fs::remove_file(self.file(name));
+        if Key::load(name, env_file).is_ok() { self.put(name, "") } else { Ok(()) }
     }
 }
 
@@ -90,6 +132,18 @@ mod tests {
         std::fs::write(&path, format!("{name}=\n")).unwrap();
         assert!(Key::load(name, &path).is_err(), "the empty line of the example counts as missing");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn what_was_entered_is_kept_where_nobody_can_read_it() {
+        let safe = Safe(std::env::temp_dir().join(format!("sayhand-safe-{}", std::process::id())));
+        assert_eq!(safe.get("K"), None);
+        safe.put("K", " sk-entered-here\r\n").unwrap();
+        assert_eq!(safe.get("K").as_deref(), Some("sk-entered-here"));
+        assert!(!std::fs::read(safe.file("K")).unwrap().windows(7).any(|w| w == b"entered"));
+        safe.put("K", "").unwrap();
+        assert_eq!(safe.get("K").as_deref(), Some(""), "cut, which is more than never entered");
+        std::fs::remove_dir_all(&safe.0).unwrap();
     }
 
     #[test]

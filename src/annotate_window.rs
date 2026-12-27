@@ -6,6 +6,7 @@ use crate::overlay::Bar;
 use anyhow::Result;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -28,16 +29,16 @@ fn rgba(c: Rgb, a: f32) -> D2D1_COLOR_F {
 }
 
 /// A 32-bit top-down picture with a device context, which Direct2D draws into and the window shows.
-struct Dib {
-    dc: HDC,
+pub struct Dib {
+    pub dc: HDC,
     bitmap: HBITMAP,
-    bits: *mut u8,
-    w: i32,
-    h: i32,
+    pub bits: *mut u8,
+    pub w: i32,
+    pub h: i32,
 }
 
 impl Dib {
-    fn new(w: i32, h: i32) -> Result<Self> {
+    pub fn new(w: i32, h: i32) -> Result<Self> {
         let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
         unsafe {
             let dc = CreateCompatibleDC(None);
@@ -124,6 +125,16 @@ impl D2 {
         Ok(unsafe { self.dw.CreateTextLayout(&wide, &self.format(font)?, max_w.max(1.0), 1e5)? })
     }
 
+    /// What is behind words.
+    fn plate(&self, brush: &ID2D1SolidColorBrush, [x0, y0, x1, y1]: Rf, pad: P, color: Rgb, alpha: f32) {
+        let radius = (pad.1 * 1.4).min((y1 - y0) / 2.0);
+        unsafe {
+            brush.SetColor(&rgba(color, 0.95 * alpha));
+            let rect = D2D_RECT_F { left: x0, top: y0, right: x1, bottom: y1 };
+            self.target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }, brush);
+        }
+    }
+
     /// Paint `draws` over `area` (whole desktop pixels) into the picture; returns its size in pixels.
     fn render(&mut self, draws: &[Draw], area: Rf) -> Result<(i32, i32)> {
         let (w, h) = (((area[2] - area[0]) as i32).max(1), ((area[3] - area[1]) as i32).max(1));
@@ -169,10 +180,7 @@ impl D2 {
                     }
                     Draw::Text { area: [x0, y0, x1, y1], text, font, pad, center, color, plate, alpha } => {
                         if let Some(p) = plate {
-                            let radius = (pad.1 * 1.25).min((y1 - y0) / 2.0);
-                            brush.SetColor(&rgba(*p, 0.92 * alpha));
-                            let rect = D2D_RECT_F { left: *x0, top: *y0, right: *x1, bottom: *y1 };
-                            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }, &brush);
+                            self.plate(&brush, [*x0, *y0, *x1, *y1], *pad, *p, *alpha);
                         }
                         if text.is_empty() {
                             continue;
@@ -194,6 +202,42 @@ impl D2 {
                         }
                         brush.SetColor(&rgba(*color, *alpha));
                         t.DrawTextLayout(v(at), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    }
+                    Draw::Writing { area: [x0, y0, x1, y1], text, font, pad, color, plate, alpha, shown, soft, dot } => {
+                        if let Some(p) = plate {
+                            self.plate(&brush, [*x0, *y0, *x1, *y1], *pad, *p, *alpha);
+                        }
+                        let layout = self.layout(text, *font, x1 - x0 - 2.0 * pad.0 + 1.0)?;
+                        let (at, mut from) = ((x0 + pad.0, y0 + pad.1), 0);
+                        // where each letter begins, in the units of the layout
+                        let mut starts = vec![];
+                        for (i, c) in text.chars().enumerate() {
+                            let there = ((shown - i as f32) / soft).clamp(0.0, 1.0);
+                            let n = c.len_utf16() as u32;
+                            if there < 1.0 {
+                                let faint = t.CreateSolidColorBrush(&rgba(*color, there * alpha), None)?;
+                                layout.SetDrawingEffect(&faint, DWRITE_TEXT_RANGE { startPosition: from, length: n })?;
+                            }
+                            starts.push(from);
+                            from += n;
+                        }
+                        brush.SetColor(&rgba(*color, *alpha));
+                        t.DrawTextLayout(v(at), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                        if *dot > 0.0 && !starts.is_empty() {
+                            let end = |i: usize| -> Result<P> {
+                                let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+                                layout.HitTestTextPosition(starts[i], true, &mut x, &mut y, &mut m)?;
+                                Ok((x, y + m.height / 2.0))
+                            };
+                            // right of the letter that appears now; it slides along with the words, but not from one line to the next
+                            let front = (shown + 1.0).min(starts.len() as f32);
+                            let (a, b) = (end(front as usize - 1)?, end((front as usize).min(starts.len() - 1))?);
+                            let b = if b.1 == a.1 && b.0 > a.0 { b } else { a };
+                            let r = 0.27 * font;
+                            let x = at.0 + a.0 + (b.0 - a.0) * front.fract() + 0.24 * font + r;
+                            brush.SetColor(&rgba(*color, dot * alpha));
+                            t.FillEllipse(&D2D1_ELLIPSE { point: v((x, at.1 + a.1)), radiusX: r * dot, radiusY: r * dot }, &brush);
+                        }
                     }
                     Draw::Stroke { .. } => {}
                 }
@@ -323,25 +367,41 @@ impl Painter for Canvas {
     }
 }
 
-/// How the bar looks with its top left corner at 0, 0: the pieces, its size, and which part of it is the stop button.
-fn pill(bar: &Bar, m: &impl Measure) -> (Vec<Draw>, P, Option<Rf>) {
+/// How bright each of the three dots is that say that we are at work: one after the other, again and again.
+fn glow(at: Duration) -> [f32; 3] {
+    const ROUND: f32 = 1.2;
+    let t = at.as_secs_f32() % ROUND / ROUND;
+    [0.0, 0.18, 0.36].map(|late| 0.25 + 0.75 * (std::f32::consts::TAU * (t - late)).cos().max(0.0))
+}
+
+/// How the bar looks with its top left corner at 0, 0: the pieces, its size, and which part of it is the stop button. `at`: how far what
+/// moves in it has got.
+fn pill(bar: &Bar, at: Duration, m: &impl Measure) -> (Vec<Draw>, P, Option<Rf>) {
     const STOP: &str = "停止";
     let k = bar.scale;
     let (font, side, s) = (13.0 * k, 14.0 * k, 4.5 * k);
     let ((tw, th), (sw, _)) = (m.text(&bar.text, font, 400.0 * k), m.text(STOP, font, 100.0 * k));
     let h = (th + 12.0 * k).ceil();
-    // the text, a thin line, a small square and the word
-    let line = side + tw + 12.0 * k;
+    // three dots, the text, a thin line, a small square and the word
+    let (dot, apart) = (2.2 * k, 7.5 * k);
+    let left = side + if bar.moves { 2.0 * (apart + dot) + 9.0 * k } else { 0.0 };
+    let line = left + tw + 12.0 * k;
     let word = line + 12.0 * k + 2.0 * s + 6.0 * k;
-    let w = if bar.stop { word + sw + side } else { side + tw + side }.ceil();
+    let w = if bar.stop { word + sw + side } else { left + tw + side }.ceil();
     let plate = |r: Rf, color, alpha| Draw::Text { area: r, text: String::new(), font, pad: (0.0, h), center: false, color, plate: Some(color), alpha };
     let text = |x: f32, w: f32, t: &str, color| Draw::Text { area: [x, (h - th) / 2.0, x + w, (h + th) / 2.0], text: t.into(), font, pad: (0.0, 0.0), center: true, color, plate: None, alpha: 1.0 };
     let mut out = vec![
         // a light edge keeps it visible on something dark
         plate([0.0, 0.0, w, h], Rgb(150, 150, 156), 0.5),
         plate([k, k, w - k, h - k], Rgb(40, 42, 48), 1.0),
-        text(side, tw, &bar.text, if bar.stop { Rgb(190, 192, 198) } else { Rgb(255, 255, 255) }),
+        text(left, tw, &bar.text, if bar.stop { Rgb(190, 192, 198) } else { Rgb(255, 255, 255) }),
     ];
+    if bar.moves {
+        for (n, alpha) in glow(at).into_iter().enumerate() {
+            let (x, y) = (side + dot + apart * n as f32, h / 2.0);
+            out.push(Draw::Fill { rect: [x - dot, y - dot, x + dot, y + dot], ellipse: true, color: Rgb(255, 255, 255), alpha });
+        }
+    }
     if bar.stop {
         let (x, y) = (line + 12.0 * k + s, h / 2.0);
         out.push(Draw::Fill { rect: [line, h * 0.28, line + k.max(1.0), h * 0.72], ellipse: false, color: Rgb(110, 112, 118), alpha: 1.0 });
@@ -365,12 +425,12 @@ impl Pill {
     }
 
     /// Show the bar, or nothing. Returns where its stop button is.
-    pub fn put(&mut self, bar: Option<&Bar>) -> Option<[i32; 4]> {
+    pub fn put(&mut self, bar: Option<&Bar>, at: Duration) -> Option<[i32; 4]> {
         let Some(bar) = bar else {
             self.sheet.hide();
             return None;
         };
-        let (draws, (w, h), stop) = pill(bar, &self.d2);
+        let (draws, (w, h), stop) = pill(bar, at, &self.d2);
         let [sx, sy, sw, _] = bar.screen;
         let (x, y) = (sx as f32 + ((sw as f32 - w) / 2.0).round(), sy as f32 + (6.0 * bar.scale).round());
         let shift = |r: Rf| [r[0] + x, r[1] + y, r[2] + x, r[3] + y];
@@ -453,24 +513,36 @@ mod tests {
     }
 
     fn bar(text: &str, stop: bool, scale: f32) -> Bar {
-        Bar { text: text.into(), stop, screen: [0, 0, 1920, 1080], scale }
+        Bar { text: text.into(), stop, moves: stop, screen: [0, 0, 1920, 1080], scale }
     }
 
     #[test]
     fn the_bar_is_small_and_has_a_button_when_there_is_something_to_stop() {
         let mut d = D2::new().unwrap();
         for (text, stop) in [("聆听中", false), ("执行中", true), ("比较三款显卡的价格", true)] {
-            let (draws, size, button) = pill(&bar(text, stop, 1.0), &d);
-            assert_eq!((button.is_some(), draws.len()), (stop, if stop { 6 } else { 3 }));
+            let (draws, size, button) = pill(&bar(text, stop, 1.0), Duration::ZERO, &d);
+            assert_eq!((button.is_some(), draws.len()), (stop, if stop { 9 } else { 3 }));
             assert!(size.1 < 36.0 && size.0 < 280.0 && button.is_none_or(|b| b[2] <= size.0 && b[3] <= size.1 && b[2] - b[0] > 50.0), "{size:?} {button:?}");
             if let Ok(dir) = std::env::var("SAYHAND_PICTURES") {
-                let (draws, size, _) = pill(&bar(text, stop, 2.0), &d);
+                let (draws, size, _) = pill(&bar(text, stop, 2.0), Duration::from_millis(250), &d);
                 let (w, h) = (size.0 as usize + 40, size.1 as usize + 40);
                 let mut under = vec![200u8; w * h * 4];
                 d.layer(&draws, [0.0, 0.0, size.0, size.1]).unwrap().onto(&mut under, w as i32, (-20, -20));
                 under.as_chunks_mut::<4>().0.iter_mut().for_each(|p| *p = [p[2], p[1], p[0], 255]);
                 image::save_buffer(format!("{dir}/bar-{}.png", text.chars().count() + stop as usize), &under, w as u32, h as u32, image::ColorType::Rgba8).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn what_moves_in_the_bar_never_stands_still_and_never_moves_the_button() {
+        let d = D2::new().unwrap();
+        let at = |ms: u64| pill(&bar("执行中", true, 1.0), Duration::from_millis(ms), &d);
+        let bright = |ms: u64| at(ms).0.iter().filter_map(|d| if let Draw::Fill { ellipse: true, alpha, .. } = d { Some((alpha * 100.0) as i32) } else { None }).collect::<Vec<_>>();
+        for ms in (0..6000).step_by(80) {
+            assert!(bright(ms).len() == 3 && bright(ms).iter().all(|b| (20..=100).contains(b)), "{:?}", bright(ms));
+            assert_ne!(bright(ms), bright(ms + 160), "at {ms}");
+            assert_eq!((at(ms).1, at(ms).2), (at(0).1, at(0).2));
         }
     }
 
@@ -481,22 +553,22 @@ mod tests {
             let desk = CreateDesktopW(w!("sayhand-bar-test"), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None).unwrap();
             SetThreadDesktop(desk).unwrap();
             let mut p = Pill::new().unwrap();
-            assert_eq!(p.put(Some(&bar("聆听中", false, 1.0))), None);
+            assert_eq!(p.put(Some(&bar("聆听中", false, 1.0)), Duration::ZERO), None);
             assert!(IsWindowVisible(p.sheet.hwnd).as_bool());
             let ex = GetWindowLongW(p.sheet.hwnd, GWL_EXSTYLE) as u32;
             assert!(ex & WS_EX_TRANSPARENT.0 != 0 && ex & WS_EX_NOACTIVATE.0 != 0);
             let mut a = 0;
             GetWindowDisplayAffinity(p.sheet.hwnd, &mut a).unwrap();
             assert_eq!(a, WDA_EXCLUDEFROMCAPTURE.0);
-            let b = p.put(Some(&bar("比较三款显卡", true, 1.5))).expect("a stop button");
+            let b = p.put(Some(&bar("比较三款显卡", true, 1.5)), Duration::ZERO).expect("a stop button");
             let mut r = RECT::default();
             GetWindowRect(p.sheet.hwnd, &mut r).unwrap();
             assert!((r.left + r.right - 1920).abs() <= 2 && r.top == 9 && r.bottom < 60, "in the middle of the upper edge: {r:?}");
             assert!(b[0] > r.left && b[2] <= r.right && b[1] >= r.top && b[3] <= r.bottom, "{r:?} {b:?}");
             // on another screen
-            let second = p.put(Some(&Bar { screen: [-1280, 100, 1280, 720], ..bar("执行中", true, 1.0) })).unwrap();
+            let second = p.put(Some(&Bar { screen: [-1280, 100, 1280, 720], ..bar("执行中", true, 1.0) }), Duration::ZERO).unwrap();
             assert!(second[2] < -500 && second[0] > -700 && second[1] == 106, "{second:?}");
-            assert_eq!(p.put(None), None);
+            assert_eq!(p.put(None, Duration::ZERO), None);
             assert!(!IsWindowVisible(p.sheet.hwnd).as_bool());
         })
         .join()

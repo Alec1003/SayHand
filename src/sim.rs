@@ -33,6 +33,9 @@ struct RuleFile {
     delay_ms: u64,
 }
 
+/// What is in the pretend start menu.
+pub const PROGRAMS: [&str; 12] = ["记事本", "计算器", "Google Chrome", "Microsoft Edge", "画图", "设置", "照片", "媒体播放器", "时钟", "日历", "微信", "Microsoft Store"];
+
 fn default_delay() -> u64 {
     80
 }
@@ -201,9 +204,12 @@ impl Sim {
             let mut shown = 0;
             let (mut last, mut since, mut n) = (None::<Arc<Frame>>, Some(Instant::now()), 0);
             let (mut state, mut entered) = (String::new(), Instant::now());
+            let mut left = false;
             while Arc::strong_count(&me) > 1 {
                 let now = me.state();
-                if now != state || me.log.since_audio().is_none() {
+                // the clock of the first state starts with the first sound; without a microphone there is none
+                if now != state || !left && me.log.since_audio().is_none() {
+                    left |= !state.is_empty() && now != state;
                     (state, entered) = (now, Instant::now());
                 } else if let Some(t) = me.states[&state].then.as_ref().filter(|t| entered.elapsed() >= Duration::from_millis(t.after_ms)) {
                     me.log.ev("sim", json!({"from": state, "action": "by itself", "to": t.to}));
@@ -348,7 +354,7 @@ mod tests {
         let ink = Ink::start(move || Ok(Box::new(SimPainter::new(painted)?) as Box<dyn Painter>), on_areas, Tip::default()).unwrap();
         let place = Place { bounds: [0.0, 0.0, 1920.0, 1080.0], scale: 1.0 };
         let put = |id: &str, shape: Shape, text: &str, look: Look| {
-            ink.run(Cmd::Put { id: id.into(), shape, text: text.into(), look, stay: Stay::Keep, answer: false, with: None, place })
+            ink.run(Cmd::Put { id: id.into(), shape, text: text.into(), more: false, look, stay: Stay::Keep, answer: false, with: None, place })
         };
         let px = |f: &Frame, x: usize, y: usize| -> [u8; 3] { f.bgra[(y * f.w as usize + x) * 4..][..3].try_into().unwrap() };
         let bare = store.latest().unwrap();

@@ -5,6 +5,7 @@
 //! DeepSeek has nothing like that: it remembers nothing, and there is no connection to keep. There every question is a request of its own
 //! that brings along everything said before it, which is kept here. For everybody else this looks like a connection that never breaks.
 use crate::auth::Auth;
+use crate::config::Provider;
 use crate::log::Log;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -13,7 +14,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use reqwest::header::AUTHORIZATION;
+use bytes::Bytes;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use std::sync::atomic::Ordering;
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
 
 /// OpenAI answers at most sixteen questions at a time on one connection.
@@ -30,16 +33,42 @@ const KEPT: usize = 16;
 /// A part of a message with this field goes along once, and is not told again with the rest of the conversation. Nobody else knows the field.
 pub const ONCE: &str = "once";
 
+/// Send one request. If the strict address does not take it and the usual one does, it is the usual one from now on.
+pub async fn post(http: &reqwest::Client, to: &Provider, auth: &HeaderValue, body: Bytes) -> reqwest::Result<reqwest::Response> {
+    post_to(http, to.strict(), to, auth, body).await
+}
+
+async fn post_to(http: &reqwest::Client, strict: Option<String>, to: &Provider, auth: &HeaderValue, body: Bytes) -> reqwest::Result<reqwest::Response> {
+    let send = |url: String| http.post(url).header(AUTHORIZATION, auth.clone()).header(CONTENT_TYPE, "application/json").body(body.clone()).send();
+    let usual = to.at("responses");
+    let Some(strict) = strict else { return send(usual).await };
+    let r = send(strict).await?;
+    // it is gone, or does not like how the functions are described; whatever else is wrong would be wrong at the other one as well
+    if !matches!(r.status().as_u16(), 400 | 404 | 405 | 410 | 422 | 501) {
+        return Ok(r);
+    }
+    let r = send(usual).await?;
+    if r.status().is_success() {
+        to.loose.store(true, Ordering::Relaxed);
+    }
+    Ok(r)
+}
+
 /// The message as the service is to get it.
 pub fn as_sent(message: &mut Value) {
-    for part in message["content"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+    for part in parts(message).into_iter().flatten().filter_map(Value::as_object_mut) {
         part.remove(ONCE);
     }
 }
 
+/// Not everything has parts: the result of a step has none. Asking for them by `[]` would add an empty field, which is turned down.
+fn parts(message: &mut Value) -> Option<&mut Vec<Value>> {
+    message.get_mut("content")?.as_array_mut()
+}
+
 /// The message as it is told again later.
 fn as_kept(message: &mut Value) {
-    if let Some(parts) = message["content"].as_array_mut() {
+    if let Some(parts) = parts(message) {
         parts.retain(|p| p.get(ONCE).is_none());
     }
 }
@@ -67,7 +96,7 @@ pub struct Line {
     auth: Auth,
     log: Log,
     /// Set for a service that remembers nothing.
-    http: Option<reqwest::Client>,
+    http: Option<(reqwest::Client, Provider)>,
     state: Arc<Mutex<State>>,
 }
 
@@ -89,8 +118,8 @@ impl Line {
     }
 
     /// For a service that remembers nothing.
-    pub fn telling_all(url: &str, auth: Auth, log: Log, http: reqwest::Client) -> Self {
-        Self { url: url.into(), auth, log, http: Some(http), state: Arc::default() }
+    pub fn telling_all(to: Provider, auth: Auth, log: Log, http: reqwest::Client) -> Self {
+        Self { url: String::new(), auth, log, http: Some((http, to)), state: Arc::default() }
     }
 
     /// The number of the connection, if there is one that can be used now.
@@ -228,7 +257,7 @@ impl Line {
     }
 
     /// One request with all that was said before it.
-    fn tell_all(&self, http: &reqwest::Client, number: u64, mut body: Value) -> Result<Answer> {
+    fn tell_all(&self, (http, to): &(reqwest::Client, Provider), number: u64, mut body: Value) -> Result<Answer> {
         let (tx, events) = mpsc::unbounded_channel();
         let b = body.as_object_mut().context("请求格式错误")?;
         let (from, new) = (b.remove("previous_response_id"), b.remove("input"));
@@ -254,11 +283,10 @@ impl Line {
         let whole = said.iter().cloned().chain(written(as_sent)).collect::<Vec<_>>().join(",");
         let whole = format!("{{\"input\":[{whole}],{}", &rest[1..]);
         said.extend(written(as_kept));
-        let (http, me) = (http.clone(), self.clone());
+        let (http, to, me) = (http.clone(), to.clone(), self.clone());
         tokio::spawn(async move {
             let went = async {
-                let req = http.post(&me.url).header(AUTHORIZATION, me.auth.header().await?).header("Content-Type", "application/json").body(whole);
-                let r = req.send().await?;
+                let r = post(&http, &to, &me.auth.header().await?, whole.into()).await?;
                 if !r.status().is_success() {
                     bail!("HTTP {}: {}", r.status(), r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
                 }
@@ -319,6 +347,8 @@ impl Line {
         b.insert("type".into(), json!("response.create"));
         b.insert("stream_id".into(), json!(lane));
         b.remove("stream");
+        // the other side keeps the conversation itself and does not know the field
+        b.get_mut("input").and_then(Value::as_array_mut).into_iter().flatten().for_each(as_sent);
         out.send(body.to_string()).ok().context("长连接已断开")?;
         Ok(Answer { lane, events })
     }
@@ -378,6 +408,77 @@ pub mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("no connection");
+    }
+
+    /// Answers one request after another with these statuses, and counts them.
+    async fn answering(statuses: Vec<u16>) -> (String, Arc<Mutex<Vec<u16>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url, left) = (format!("http://{}", server.local_addr().unwrap()), Arc::new(Mutex::new(statuses)));
+        let mine = left.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = server.accept().await {
+                let mut b = vec![];
+                while !b.ends_with(b"{}") && s.read_buf(&mut b).await.unwrap_or(0) > 0 {}
+                let status = mine.lock().unwrap().remove(0);
+                let _ = s.write_all(format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await;
+            }
+        });
+        (url, left)
+    }
+
+    #[tokio::test]
+    async fn the_usual_address_is_there_when_the_strict_one_is_not() {
+        use crate::config::{Api, DEEPSEEK};
+        let dir = std::env::temp_dir().join(format!("sayhand-strict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = |text: &str| {
+            std::fs::write(dir.join("s.toml"), text).unwrap();
+            crate::config::Config::load(&dir.join("s.toml"), Some(DEEPSEEK), None).unwrap().provider
+        };
+        let p = provider("");
+        assert_eq!((p.api, p.strict().as_deref(), p.at("models").as_str()), (Api::DeepSeek, Some("https://api.deepseek.com/beta/responses"), "https://api.deepseek.com/models"));
+        assert_eq!(provider("[provider.deepseek]\nurl = \"https://example.com/v1\"").strict(), None, "somebody else's address is taken as it is");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // strict, usual, what comes back, and whether it is the usual one from then on
+        for (strict, usual, back, loose) in [(200, 500, 200, false), (429, 200, 429, false), (404, 200, 200, true), (400, 400, 400, false)] {
+            let ((a, _), (b, left)) = (answering(vec![strict]).await, answering(vec![usual]).await);
+            let to = Provider { url: b, loose: Arc::default(), ..p.clone() };
+            let r = post_to(&crate::vision::client().unwrap(), Some(a), &to, &HeaderValue::from_static("x"), Bytes::from_static(b"{}")).await.unwrap();
+            assert_eq!((r.status().as_u16(), to.loose.load(Ordering::Relaxed)), (back, loose), "{strict} {usual}");
+            assert_eq!(left.lock().unwrap().is_empty(), matches!(strict, 400 | 404));
+        }
+        p.loose.store(true, Ordering::Relaxed);
+        assert_eq!(p.clone().strict(), None, "for all that belongs to this run");
+    }
+
+    #[test]
+    fn what_has_no_parts_stays_as_it_is() {
+        let result = json!({"type": "function_call_output", "call_id": "c", "output": "done"});
+        for f in [as_sent, as_kept] {
+            let mut r = result.clone();
+            f(&mut r);
+            assert_eq!(r, result);
+        }
+    }
+
+    #[tokio::test]
+    async fn our_own_marks_do_not_go_out_on_the_line() {
+        let dir = std::env::temp_dir().join(format!("sayhand-marks-{}", std::process::id()));
+        let (url, mut got) = stand_in(|_| Some(vec![(0, json!({"type": "response.completed"}))])).await;
+        let l = Line::new(&url, Auth::Key(crate::key::Key::fake("test")), Log::open(&dir, true).unwrap());
+        let n = connected(&l).await;
+        let mut part = json!({"type": "input_text", "text": "a part"});
+        part[ONCE] = json!(true);
+        l.ask(n, json!({"input": [{"type": "function_call_output", "call_id": "c", "output": "done"}, {"role": "user", "content": [part, {"type": "input_text", "text": "all"}]}]}), None).unwrap();
+        let q = got.recv().await.unwrap();
+        let result = json!({"type": "function_call_output", "call_id": "c", "output": "done"});
+        let sent = json!([result, {"role": "user", "content": [{"type": "input_text", "text": "a part"}, {"type": "input_text", "text": "all"}]}]);
+        assert_eq!(q["input"], sent, "all of it is sent, without the mark and with nothing added");
+        let mut kept = result.clone();
+        as_kept(&mut kept);
+        assert_eq!(kept, result);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -220,7 +220,8 @@ fn open(dev: &cpal::Device, tx: Sender<Raw>) -> Result<cpal::Stream> {
 /// A microphone that delivers nothing for this long is opened again.
 const DEAD: Duration = Duration::from_secs(2);
 
-fn peak(v: &[i16]) -> f32 {
+/// The loudest sample, 0 to 1.
+pub fn peak(v: &[i16]) -> f32 {
     v.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0) as f32 / 32768.0
 }
 
