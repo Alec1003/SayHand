@@ -22,7 +22,7 @@
 
 ## 简单教程
 
-1. **下载。** 打开 [Releases](https://github.com/Lenfaa/sayhand/releases/latest)，在 Assets 里点名字以 `windows-x64.zip` 结尾的文件。下载后右键选“全部解压缩”，放进单独的文件夹，不要在压缩包里直接运行。
+1. **下载。** 打开 [Releases](https://github.com/Lenfaa/SayHand/releases/latest)，在 Assets 里点名字以 `windows-x64.zip` 结尾的文件。下载后右键选“全部解压缩”，放进单独的文件夹，不要在压缩包里直接运行。
 2. **打开。** 双击 `sayhand.exe`。如果出现“Windows 已保护你的电脑”，是因为程序没有代码签名。确认是从上面的链接下载的，再点“更多信息”“仍要运行”。
 3. **跟着窗口走。** 选语言，连接账号，选麦克风和说话方式。每一步都可以跳过，以后在设置里改。
 4. **说第一句话。** 按住 `F8`，说“打开记事本”，然后松开。
@@ -216,7 +216,7 @@ $env:RUST_TEST_THREADS = 4; cargo test
 把下面这段粘贴给能在本机执行命令的 agent：
 
 ```text
-在我的 Windows 电脑上安装并配置 SayHand（https://github.com/Lenfaa/sayhand）。
+在我的 Windows 电脑上安装并配置 SayHand（https://github.com/Lenfaa/SayHand）。
 1. 阅读 README.md 和 defaults/设置说明.md。
 2. 下载最新的 release，解压到单独的文件夹，在那里运行 .\sayhand check。
    没有 release 就检查 Rust（MSVC）、VS 2022 生成工具（C++）和 CMake，告诉我缺什么，再用 cargo build --release 编译。

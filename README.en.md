@@ -22,7 +22,7 @@ Written in Rust. Works with OpenAI (an API key or a ChatGPT plan) and DeepSeek; 
 
 ## Getting started
 
-1. **Download.** Open [Releases](https://github.com/Lenfaa/sayhand/releases/latest) and, under Assets, click the file whose name ends in `windows-x64.zip`. Right-click it, choose "Extract All" and unpack it into a folder of its own. Do not run it from inside the zip.
+1. **Download.** Open [Releases](https://github.com/Lenfaa/SayHand/releases/latest) and, under Assets, click the file whose name ends in `windows-x64.zip`. Right-click it, choose "Extract All" and unpack it into a folder of its own. Do not run it from inside the zip.
 2. **Open it.** Double-click `sayhand.exe`. If "Windows protected your PC" appears, that is because the program is not code-signed. Make sure it came from the link above, then click "More info" and "Run anyway".
 3. **Follow the window.** Choose the language, connect an account, choose the microphone and how to talk. Each step can be skipped and changed later in the settings.
 4. **Say something.** Hold `F8`, say "open Notepad" and let go.
@@ -212,7 +212,7 @@ When you publish a binary, create the licence texts of the dependencies with `py
 Paste this into an agent that can run commands on your PC:
 
 ```text
-Install and set up SayHand (https://github.com/Lenfaa/sayhand) on my Windows PC.
+Install and set up SayHand (https://github.com/Lenfaa/SayHand) on my Windows PC.
 1. Read README.en.md and defaults/SETTINGS.md.
 2. Download the latest release, unpack it into a folder of its own and run .\sayhand check there.
    If there is no release, check for Rust (MSVC), VS 2022 Build Tools (C++) and CMake, tell me what is missing, then build with cargo build --release.
