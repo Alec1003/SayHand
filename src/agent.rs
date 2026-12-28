@@ -298,7 +298,7 @@ struct Task {
     waiting: Option<(Instant, Arc<Frame>)>,
     waiting_since: Instant,
     /// Earlier screens the model wants to see, and with how many more questions.
-    back: Vec<(i32, Arc<Vec<u8>>)>,
+    back: Vec<(i32, String, Arc<Vec<u8>>)>,
     back_for: u32,
     /// When the user last said something that was certainly for us.
     spoken: Instant,
@@ -3509,7 +3509,11 @@ impl Agent {
         let id = self.counter as usize;
         let text = Action::LookBack { pages: pages.clone() }.describe();
         let shown = |p: &i32| self.task.back.iter().any(|b| b.0 == *p);
-        let found: Vec<_> = pages.iter().take(BACK_MOST).filter_map(|&p| Some((p, self.pages.get(p)?))).collect();
+        let found: Vec<_> = pages.iter().take(BACK_MOST).filter_map(|&p| {
+            let jpeg = self.pages.get(p)?;
+            let when = self.pages.caption(p).unwrap_or_default();
+            Some((p, when, jpeg))
+        }).collect();
         let result = match () {
             _ if found.is_empty() => "failed: there is no such earlier screen".to_string(),
             _ if pages.iter().all(shown) => "it is shown already".into(),

@@ -139,6 +139,16 @@ impl Pages {
     pub fn get(&self, id: i32) -> Option<Arc<Vec<u8>>> {
         self.0.lock().unwrap().pages.iter().find(|p| p.id == id).map(|p| p.jpeg.clone())
     }
+
+    /// What to say about a page when it is shown again: how long ago it was there, and for how long.
+    pub fn caption(&self, id: i32) -> Option<String> {
+        let now = Instant::now();
+        let pages = self.0.lock().unwrap();
+        let p = pages.pages.iter().find(|p| p.id == id)?;
+        let ago = now.saturating_duration_since(p.last).as_secs();
+        let there = p.last.saturating_duration_since(p.first).as_secs();
+        Some(format!("{ago} s ago, there for {there} s"))
+    }
 }
 
 #[cfg(test)]

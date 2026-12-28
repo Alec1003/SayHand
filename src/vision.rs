@@ -83,8 +83,8 @@ pub struct Link {
 pub struct Ask {
     /// None: a quick question that only needs the words.
     pub frame: Option<Arc<Frame>>,
-    /// Earlier screens the model wanted to see again: their numbers and JPEGs.
-    pub back: Vec<(i32, Arc<Vec<u8>>)>,
+    /// Earlier screens the model wanted to see again: their numbers, how long ago they were there, and JPEGs.
+    pub back: Vec<(i32, String, Arc<Vec<u8>>)>,
     pub text: String,
     /// For quick questions: something of ours is on the screen, and something was.
     pub marks: (bool, bool),
@@ -152,7 +152,7 @@ fn url(jpeg: &[u8]) -> String {
 #[derive(Default)]
 struct Pictures {
     now: Option<String>,
-    back: Vec<(i32, String)>,
+    back: Vec<(i32, String, String)>,
     views: Vec<(View, String)>,
     /// What it says, and the picture if there is one.
     film: Option<(String, Option<String>)>,
@@ -474,8 +474,13 @@ impl Vision {
         }
         let mut content = vec![json!({"type": "input_text", "text": a.text})];
         let picture = |text: String, url: &str| [json!({"type": "input_text", "text": text}), json!({"type": "input_image", "image_url": url, "detail": "original"})];
-        for (id, url) in &see.back {
-            content.extend(picture(format!("Earlier screen {id}, only to look at:"), url));
+        for (id, when, url) in &see.back {
+            // once: a replay is looked at this once; a stateless service must not be told it again with the rest of the history
+            let when = if when.is_empty() { String::new() } else { format!(", {when}") };
+            content.extend(picture(format!("Earlier screen {id}{when}, only to look at:"), url).map(|mut part| {
+                part[ONCE] = json!(true);
+                part
+            }));
         }
         for (view, url) in &see.views {
             content.extend(picture(view.text.clone(), url).map(|mut part| {
@@ -675,7 +680,7 @@ impl Vision {
         let whole = a.size;
         let twice = frame.clone().filter(|_| self.provider.second_look).map(|f| (Whole { screen: (f.w, f.h), sent: whole, scale: a.scale }, f));
         let see = tokio::task::spawn_blocking(move || {
-            let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, url(jpeg))).collect(), ..Pictures::default() };
+            let mut see = Pictures { back: back.iter().map(|(id, when, jpeg)| (*id, when.clone(), url(jpeg))).collect(), ..Pictures::default() };
             if let Some(f) = frame {
                 see.now = Some(url(&f.jpeg_in(quality, whole)?));
                 see.views = views.into_iter().map(|v| v.jpeg(&f, quality).map(|j| (v, url(&j)))).collect::<Result<_>>()?;
