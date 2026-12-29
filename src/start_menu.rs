@@ -11,6 +11,13 @@ pub const MOST: usize = 254;
 
 /// Read once at the start. It takes a few milliseconds up to a second, depending on how much is installed.
 pub fn programs() -> Result<Vec<String>> {
+    let mut all = all_programs()?;
+    all.truncate(MOST);
+    Ok(all)
+}
+
+/// Local matching needs every installed name; the model's choice-count limit does not apply.
+pub fn all_programs() -> Result<Vec<String>> {
     // the shell wants a thread of its own kind, and ours are of another one
     let all = std::thread::spawn(|| unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -57,7 +64,6 @@ fn only_programs(all: Vec<(String, String)>) -> Vec<String> {
             out.push(name.into());
         }
     }
-    out.truncate(MOST);
     out
 }
 
@@ -74,7 +80,7 @@ mod tests {
             e("卸载某输入法", "x"), e("三角洲行动", "{6D8}\\launcher.exe"), e("Uninstall Telegram", "unins000.exe"), e("用户手册 (PDF, English)", "a.pdf"),
         ];
         assert_eq!(only_programs(all), ["记事本", "Google Chrome", "ChatGPT", "Counter-Strike 2", "获取帮助", "三角洲行动"]);
-        assert_eq!(only_programs((0..400).map(|i| e(&format!("程序 {i}"), "x")).collect()).len(), MOST);
+        assert_eq!(only_programs((0..400).map(|i| e(&format!("程序 {i}"), "x")).collect()).len(), 400);
     }
 
     #[test]

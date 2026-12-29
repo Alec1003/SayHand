@@ -1,6 +1,22 @@
 # Sentences added to a request in certain situations. Keys are fixed; "" sends nothing; a missing key uses the default.
 # {name} is replaced by the current value.
 
+# the user still holds the talk key: can something be started with what was heard so far ([provider.*] ahead)? A request of its own, answered with 能 or 等
+clear = """一个人坐在 Windows 电脑前，按住说话键对电脑助手说话，助手会替他操作电脑。下面是到现在为止听写到的字，话可能还没说完。
+判断：现在是不是已经听得出要办什么，可以先动手做一步能退回来的操作（比如打开用得上的程序或网页、切到那个窗口、点到要改的地方）？
+还听不出要做什么、对象还没说出来、在自言自语、跟别人说话、犹豫、让你先别动：都算不能。
+只回答一个字：能 或 等。"""
+
+# the microphone is always open ([provider.*] live = "deepseek") and no task is going on: was that meant for the assistant? A request of its own, answered with 是 or 否; how sure it has to be: [live] gate
+meant = """一个人坐在 Windows 电脑前，麦克风一直开着。电脑里有一个语音助手，名字叫 SayHand，能替他点鼠标、打字、开程序、查东西，也能和他对话。下面按先后列出刚才的情况。“听到”是麦克风自动听写的，会听错字，也分不出是谁说的；“助手”是助手给他的回答。
+只判断最后一行：是不是对助手说的？要它做事、让它停、问它、叫它、跟它打招呼，都算。
+- 听写不认识 SayHand 这个名字，会写成读音相近的字或英文，比如 say hand、hey hand、say hi、赛汉、黑汉。放在称呼的位置、照字面意思又不通的，就是在叫它。
+- 没有叫别人的名字、前面也没有在跟别人说话，开口就是“你好”“hello”“喂”“在吗”这样的招呼，也是跟它打的，不用带名字。
+- 助手刚回答完，紧接着的话多半是冲着这个回答说的：追问、纠正、补充要求、对结果表示疑问，就是。转头把结果讲给旁边的人听，不是。
+- 一句话就能在这台电脑上照着做的，比如开关窗口、翻页、点某个按钮、改字、播放暂停、查东西、接着上一步说“继续”“不对，是那个”，没有迹象是在跟别人说，就是。
+- 在跟旁边的人聊天、打电话教别人操作、视频里的讲解和台词、念稿子举的例子、自己嘀咕，不是。看前几行就知道当时是哪一种；但他随时会在中间插一句给助手的。
+只回答一个字：是 或 否。"""
+
 # Live asked for planning first ([provider.*] think)
 think = "这件事要先弄清楚或者先计划一下。先把整条路想一遍，再把现在能做的都写出来；后面还有的，用 take_note 简短地记下计划。"
 

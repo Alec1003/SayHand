@@ -28,6 +28,8 @@ pub enum Trouble {
     NoMic,
     /// Nothing usable came from the model, again and again.
     Lost,
+    /// Repeated or unproductive input was blocked by the execution guard.
+    Repeat,
     /// The user has set how much may be spent.
     Budget,
 }
@@ -82,6 +84,7 @@ impl Trouble {
             Self::Unreachable(a) => t(format!("无法连接 {}", who(a)), format!("Can’t reach {}", who(a))),
             Self::Silent => t("麦克风没有声音", "No sound from the microphone").into(),
             Self::NoMic => t("无法使用麦克风", "The microphone can’t be used").into(),
+            Self::Repeat => t("重复操作已暂停", "Repeated action paused").into(),
             Self::Lost => t("未能完成", "Couldn’t finish").into(),
             Self::Budget => t("已达到费用上限", "Spending limit reached").into(),
         }
@@ -93,7 +96,7 @@ impl Trouble {
             Self::Money(Api::DeepSeek) => Cure::Web("pay-deepseek"),
             Self::Money(_) => Cure::Web("pay-api"),
             Self::Used => Cure::Web("usage"),
-            Self::Busy(_) | Self::Offline | Self::Unreachable(_) | Self::Lost => Cure::Again,
+            Self::Busy(_) | Self::Offline | Self::Unreachable(_) | Self::Lost | Self::Repeat => Cure::Again,
             Self::Silent | Self::NoMic => Cure::Settings("speak"),
             Self::Budget => return None,
         })

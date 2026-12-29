@@ -79,8 +79,12 @@ fn needs(p: &Provider) -> Who {
 /// Who hears the user when they work on a ChatGPT plan, which does not pay for speech: whoever the settings name, if there is a key for them,
 /// otherwise whoever there is a key for.
 fn voice(p: &Provider, has: Has) -> Option<Who> {
-    if !p.live.is_empty() && has.api {
-        return Some(Who::Api);
+    if !p.live.is_empty() {
+        // `live` names who listens all the time: "deepseek" needs its own key, anything else an OpenAI one
+        let who = if p.live.trim().eq_ignore_ascii_case(DEEPSEEK) { Who::DeepSeek } else { Who::Api };
+        if has.has(who) {
+            return Some(who);
+        }
     }
     let wanted = if p.transcribe.trim().eq_ignore_ascii_case(DEEPSEEK) { Who::DeepSeek } else { Who::Api };
     [wanted, Who::DeepSeek].into_iter().find(|w| has.has(*w))
@@ -91,7 +95,8 @@ fn fit_to(p: &mut Provider, has: Has) {
         return;
     }
     let v = voice(p, has);
-    if v != Some(Who::Api) {
+    // `live` stays only when the one it names has a key; otherwise the microphone is closed between presses
+    if !p.live.is_empty() && !has.has(if p.live.trim().eq_ignore_ascii_case(DEEPSEEK) { Who::DeepSeek } else { Who::Api }) {
         p.live.clear();
     }
     if v == Some(Who::DeepSeek) {
@@ -131,10 +136,12 @@ fn use_it(who: Who) -> Lines {
 }
 
 /// Who writes down what is said to a ChatGPT plan. Only OpenAI has something that listens all the time without a model of DeepSeek beside it.
-fn hear_with(who: Who) -> Lines {
+fn hear_with(who: Who, cfg: &Config) -> Lines {
     let mut l = vec![("provider.openai".into(), "transcribe", text(who.api().name()))];
-    if who != Who::Api {
-        l.push(("provider.openai".into(), "live", text("")));
+    if who == Who::DeepSeek {
+        // speech by DeepSeek can be always-on too; when it was already open, keep it open as deepseek
+        let open = cfg.named(OPENAI).is_ok_and(|p| !p.live.is_empty());
+        l.push(("provider.openai".into(), "live", text(if open { DEEPSEEK } else { "" })));
     }
     l
 }
@@ -146,6 +153,8 @@ fn talk(always: bool, cfg: &Config) -> Lines {
         let p = cfg.named(name).ok()?;
         let live = match p.api {
             _ if !always => "",
+            // speech by DeepSeek means `live = "deepseek"` also on an OpenAI model
+            Api::OpenAi if p.transcribe.trim().eq_ignore_ascii_case(DEEPSEEK) => DEEPSEEK,
             // whatever the user has written there themselves
             Api::OpenAi if !p.live.is_empty() => &p.live,
             Api::OpenAi => GPT_LIVE,
@@ -162,7 +171,7 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
     Some(match (id, value) {
         ("use", "gpt") => line("model", "provider", OPENAI),
         ("use", "deepseek") => line("model", "provider", DEEPSEEK),
-        ("voice", _) => hear_with(Who::named(value).filter(|w| *w != Who::Plan)?),
+        ("voice", _) => hear_with(Who::named(value).filter(|w| *w != Who::Plan)?, cfg),
         // only OpenAI has two speeds
         ("speed", "fast" | "normal") => line(&format!("provider.{}", gpt(cfg)), "tier", if value == "fast" { FAST } else { STANDARD }),
         ("pointer", "fast" | "slow") => line("mouse", "speed", value),
@@ -236,7 +245,7 @@ impl Accounts {
             "talk": {
                 "mode": if now.live.is_empty() { "key" } else { "open" },
                 // a ChatGPT plan does not pay for something that listens all the time
-                "needs": if needs(&cfg.provider) == Who::Plan && !has.api { "api" } else { "" },
+                "needs": if needs(&cfg.provider) == Who::Plan && !has.api && !has.deepseek { "api" } else { "" },
                 "key": cfg.hotkeys.talk, "name": keys::pretty(&cfg.hotkeys.talk),
                 "mic": mic, "mics": mics,
             },
@@ -282,9 +291,10 @@ impl Accounts {
 
     /// Use this account. What was only right for the plan does not stay behind.
     fn switch(&self, who: Who) -> Lines {
+        let cfg = self.config();
         let mut l = use_it(who);
-        if who == Who::Api && self.config().named(OPENAI).is_ok_and(|p| needs(&p) == Who::Plan) {
-            l.extend(hear_with(who));
+        if who == Who::Api && cfg.named(OPENAI).is_ok_and(|p| needs(&p) == Who::Plan) {
+            l.extend(hear_with(who, &cfg));
         }
         l
     }
@@ -305,9 +315,10 @@ impl Accounts {
         try_key(&p, &sane).await?;
         let keep = || -> Result<()> {
             Safe::usual().context(NO_HOME)?.put(&p.key_env, key)?;
+            let cfg = self.config();
             self.write(match to {
-                "voice" => hear_with(who),
-                "open" => [hear_with(who), talk(true, &self.config())].concat(),
+                "voice" => hear_with(who, &cfg),
+                "open" => [hear_with(who, &cfg), talk(true, &cfg)].concat(),
                 _ => self.switch(who),
             })
         };
@@ -458,6 +469,28 @@ mod tests {
         p.live = "x".into();
         fit_to(&mut p, Has::default());
         assert_eq!(p.live, "x");
+    }
+
+    #[test]
+    fn a_plan_talks_all_the_time_through_deepseek() {
+        // with a DeepSeek key, `live = "deepseek"` stays on a ChatGPT plan
+        let plan = || Provider { auth: AuthMode::Chatgpt, live: DEEPSEEK.into(), transcribe: DEEPSEEK.into(), ..Default::default() };
+        let mut p = plan();
+        fit_to(&mut p, Has { plan: true, api: false, deepseek: true });
+        assert_eq!((p.live.as_str(), p.transcribe.as_str()), (DEEPSEEK, DEEPSEEK));
+        // without the key the microphone closes again
+        let mut p = plan();
+        fit_to(&mut p, Has { plan: true, ..Default::default() });
+        assert!(p.live.is_empty());
+        // choosing DeepSeek as the voice keeps an open microphone open, as deepseek
+        let folder = std::env::temp_dir().join(format!("sayhand-accounts-open-{}", std::process::id()));
+        let a = Accounts(Home(folder.clone()));
+        a.0.prepare().unwrap();
+        a.set("mode", "open").unwrap();
+        a.set("voice", "deepseek").unwrap();
+        let cfg = Config::load(&a.0.settings(), None, None).unwrap();
+        assert_eq!((cfg.provider.live.as_str(), cfg.provider.transcribe.as_str()), (DEEPSEEK, DEEPSEEK));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

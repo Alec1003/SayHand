@@ -977,7 +977,7 @@ fn complete(q: &Value) {
 
 fn deepseek(r: &mut Rig, url: String) {
     let file = r.dir.join("settings.toml");
-    std::fs::write(&file, "[model]\nprovider = \"deepseek\"\nquick = false\n[provider.deepseek]\ntwice = false").unwrap();
+    std::fs::write(&file, "[model]\nprovider = \"deepseek\"\nquick = false\nlocal_commands = false\n[provider.deepseek]\ntwice = false").unwrap();
     let cfg = Config::load(&file, None, None).unwrap();
     let provider = Provider { url: url.clone(), ..cfg.provider.clone() };
     let line = crate::conversation::Line::telling_all(provider.clone(), Auth::Key(Key::fake("test")), r.a.log.clone(), crate::vision::client().unwrap());

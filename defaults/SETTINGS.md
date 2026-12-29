@@ -54,11 +54,12 @@ Preferences and history are kept on this PC only, in `%USERPROFILE%\.sayhand`.
 ### [model]
 
 - `provider` (`"openai"`): which model works. `openai`, `deepseek`, or the name of a custom `[provider.<name>]`.
+- `local_commands` (true): route explicit simple commands through local rules before asking a model. Examples include opening an installed app, scrolling, shortcuts and literal text entry. Named buttons require a unique enabled, visible accessibility match in the foreground window; unresolved targets fall back to the model. Sensitive dialogs and risky shortcuts still require confirmation. Successful local commands do not trigger model verification.
 - `session` (true): keep one conversation going. false: every request explains everything anew, slower and more expensive.
 - `quick` (GPT false, DeepSeek true): open apps with a separate request without a screenshot, about 0.5 s faster.
 - `film` (true): the model may look at what appeared and vanished a moment ago. Kept in memory only, up to 96 MB.
 - `max_parallel` (GPT 1, DeepSeek 3): how many requests may run at once while the user is speaking.
-- `hedge_ms` (2500): when a request shows no activity for so many milliseconds, send another one and take the quicker answer.
+- `hedge_ms` (5000): after this many milliseconds without streaming progress, send at most one extra request and take the quicker answer. A delayed duplicate cannot trigger another, and requests already sent in pairs get no delayed duplicate. Set to `0` to disable delayed duplicates (without changing `twice`).
 
 ### [provider.openai] and [provider.deepseek]
 
@@ -68,6 +69,7 @@ Preferences and history are kept on this PC only, in `%USERPROFILE%\.sayhand`.
 - `think` (`"medium"`, `"high"`): how long it thinks before the first step when that needs a plan. `none` turns it off.
 - `tier` (`"fast"`): GPT only. `fast` is "Fast" in the settings window and `default` is "Normal". The only difference is whether requests ask for the fast mode.
 - `small_height` (600, 0): size of the screenshots, as the height of a 16:9 picture. 0: the largest size the model takes.
+- `ahead` (GPT false, DeepSeek true): with transcribed open-mic speech, check intent and plan the first step in parallel; execution waits for approval. Enabling this can reduce first-action latency, but unrelated speech may also trigger a planning request that is later discarded.
 - `keep_tokens` (32000, 48000): drop old screenshots when the conversation gets longer than this. DeepSeek is sent the whole conversation every time, so more makes every step slower, and less makes it forget what it has read.
 - `url`, `key_env`: the address of the service, and the name of the key. `key_env` is a name, not the key itself.
 - `live` (`""`): how to talk. `""`: hold a key. `"gpt-live-1.2"`: just talk, a speech model of OpenAI listens all the time, USD 0.05 per minute, needs an OpenAI key. `"deepseek"`: just talk, for DeepSeek only, nothing is sent while nobody speaks.
@@ -76,7 +78,6 @@ Preferences and history are kept on this PC only, in `%USERPROFILE%\.sayhand`.
 DeepSeek only:
 
 - `show_press` (true): after a click that changed nothing, attach an enlarged picture of that spot.
-- `ahead` (true): think about the first step while it is still being decided whether the user has said enough.
 - `second_look` (true): look at an enlarged picture before clicking something narrow, such as an icon; about 1 s more.
 - `twice` (true): send every request with a screenshot twice at the same time and take the quicker answer, at about twice the cost.
 - `plain_after_ms` (4000): if nothing has happened after so long, ask again without thinking. 0 turns it off.

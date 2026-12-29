@@ -32,6 +32,8 @@ fn two_screens() -> Vec<crate::displays::Display> {
 fn rig(name: &str) -> Rig {
     let dir = std::env::temp_dir().join(format!("sayhand-agent-{name}-{}", std::process::id()));
     let mut cfg = Config::default();
+    // Existing scenarios exercise the model loop; local command routing has its own tests.
+    cfg.model.local_commands = false;
     cfg.provider.live = crate::config::GPT_LIVE.into();
     let log = Log::open(&dir, true).unwrap();
     let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0 }, Default::default()).unwrap();
@@ -304,9 +306,9 @@ async fn a_window_opening_on_the_other_display_moves_the_view() {
 }
 
 #[tokio::test]
-async fn the_same_place_can_be_pressed_on_and_on_and_the_model_hears_how_often() {
+async fn explicit_repeat_counts_are_allowed_and_the_model_hears_how_often() {
     let mut r = rig("repeat");
-    r.hear("把记事本调出来", 0.9, 0.9);
+    r.hear("请在同一位置连续点击六次", 0.9, 0.9);
     for i in 0..6 {
         let id = r.flight();
         r.reply(id, Action::Click { x: 1142, y: 1063 + i });
@@ -449,6 +451,113 @@ async fn a_question_that_hangs_gets_a_twin_even_where_only_one_is_allowed() {
     r.hear("快点", 0.9, 0.9);
     r.a.on_tick();
     assert_eq!(r.a.flights.len(), 2, "and no third one");
+    // Both the original and its duplicate remain silent for several more timeout periods.
+    for _ in 0..5 {
+        for f in r.a.flights.values_mut() {
+            f.heard_of -= Duration::from_millis(r.a.cfg.model.hedge_ms + 100);
+        }
+        r.a.hedge();
+        assert_eq!(r.a.flights.len(), 2, "a duplicate must not start another duplicate");
+    }
+}
+
+#[tokio::test]
+async fn hedge_waits_for_silence_since_the_latest_streaming_progress() {
+    let mut r = rig("hedge-progress");
+    r.a.cfg.model.quick = false;
+    r.hear("点一下确定", 0.9, 0.9);
+    let id = r.flight();
+    let ago = Instant::now() - Duration::from_millis(r.a.cfg.model.hedge_ms + 100);
+    let f = r.a.flights.get_mut(&id).unwrap();
+    (f.t0, f.heard_of) = (ago, ago);
+    r.a.on_model(id, (1920, 1080), ModelEv::Alive);
+    r.a.hedge();
+    assert_eq!(r.a.flights.len(), 1, "streaming progress restarts the timeout even on OpenAI");
+    r.a.flights.get_mut(&id).unwrap().heard_of = ago;
+    r.a.hedge();
+    assert_eq!(r.a.flights.len(), 2, "a stream that actually stalls still gets one duplicate");
+}
+
+#[tokio::test]
+async fn hedge_can_be_disabled() {
+    let mut r = rig("hedge-disabled");
+    (r.a.cfg.model.quick, r.a.cfg.model.hedge_ms) = (false, 0);
+    r.hear("点一下确定", 0.9, 0.9);
+    let id = r.flight();
+    r.a.flights.get_mut(&id).unwrap().heard_of -= Duration::from_secs(60);
+    r.a.hedge();
+    assert_eq!(r.a.flights.len(), 1);
+}
+
+#[tokio::test]
+async fn requests_already_sent_in_pairs_get_no_delayed_hedge() {
+    let mut r = rig("hedge-paired");
+    (r.a.cfg.model.quick, r.a.cfg.provider.twice) = (false, true);
+    r.hear("点一下确定", 0.9, 0.9);
+    assert_eq!(r.a.flights.len(), 2);
+    for f in r.a.flights.values_mut() {
+        f.heard_of -= Duration::from_secs(60);
+    }
+    r.a.hedge();
+    assert_eq!(r.a.flights.len(), 2, "the pair is already redundant");
+}
+
+#[tokio::test]
+async fn an_unsent_hedge_does_not_use_up_the_retry() {
+    let mut r = rig("hedge-unsent");
+    r.a.cfg.model.quick = false;
+    r.hear("点一下确定", 0.9, 0.9);
+    let id = r.flight();
+    r.a.flights.get_mut(&id).unwrap().heard_of -= Duration::from_secs(60);
+    let session = r.a.session.take();
+    r.a.hedge();
+    assert!(!r.a.flights[&id].hedged && r.a.flights[&id].can_hedge);
+    r.a.session = session;
+    r.a.hedge();
+    assert_eq!(r.a.flights.len(), 2);
+}
+
+#[tokio::test]
+async fn hedge_and_plain_fallback_do_not_add_duplicates_to_each_other() {
+    for hedge_first in [false, true] {
+        let mut r = rig(if hedge_first { "hedge-before-plain" } else { "plain-before-hedge" });
+        r.a.cfg.model.quick = false;
+        r.a.cfg.provider.plain_after_ms = 100;
+        r.hear("点一下确定", 0.9, 0.9);
+        let id = r.flight();
+        let ago = Instant::now() - Duration::from_secs(60);
+        let f = r.a.flights.get_mut(&id).unwrap();
+        (f.t0, f.heard_of) = (ago, ago);
+        if hedge_first {
+            r.a.hedge();
+        } else {
+            r.a.ask_plainly();
+        }
+        assert_eq!(r.a.flights.len(), 2);
+        for f in r.a.flights.values_mut() {
+            (f.t0, f.heard_of) = (ago, ago);
+        }
+        r.a.hedge();
+        r.a.ask_plainly();
+        assert_eq!(r.a.flights.len(), 2, "the other fallback must not add a third request");
+    }
+}
+
+#[tokio::test]
+async fn either_side_of_a_hedge_can_win_and_the_other_cannot_act() {
+    for duplicate_wins in [false, true] {
+        let mut r = rig(if duplicate_wins { "hedge-backup-wins" } else { "hedge-original-wins" });
+        r.a.cfg.model.quick = false;
+        r.hear("点一下确定", 0.9, 0.9);
+        let original = r.flight();
+        r.a.flights.get_mut(&original).unwrap().heard_of -= Duration::from_secs(60);
+        r.a.hedge();
+        let duplicate = r.flight();
+        let (winner, loser) = if duplicate_wins { (duplicate, original) } else { (original, duplicate) };
+        r.reply(winner, Action::Click { x: 5, y: 5 });
+        r.reply(loser, Action::Click { x: 10, y: 10 });
+        assert_eq!(r.presses(), ["click(5, 5)"], "the losing request cannot execute a second action");
+    }
 }
 
 #[tokio::test]
@@ -545,10 +654,8 @@ async fn an_answer_after_typing_ends_the_task_and_can_be_shown_again() {
     let id = r.flight();
     r.answers(id, vec![say_so("写好了，在第一行", true)]);
     assert!(r.a.task.finished.is_some());
-    // our own look at the text does not take the task up again
-    assert_eq!(r.wait_for_question(), Some(REVIEW));
-    let id = r.flight();
-    r.answers(id, vec![Action::Done]);
+    // A text-only answer is already complete; no screenshot review is needed.
+    assert!(r.a.look.is_none() && r.a.flights.is_empty());
     later(&mut r);
     assert!(r.a.task.heard.is_empty() && r.a.task.steps.is_empty() && r.marks() == ["r1"], "the answer can still be read");
     r.a.on_guard(GuardEv::Close("r1".into()));
@@ -628,38 +735,65 @@ async fn what_the_model_notes_is_there_for_all_later_steps() {
 }
 
 #[tokio::test]
-async fn a_task_without_any_effect_is_only_ended_by_the_model() {
+async fn a_task_without_any_effect_is_paused_before_more_exploration() {
     let mut r = rig("stuck");
     r.hear("点一下确定", 0.9, 0.9);
-    for n in 0..45 {
+    for n in 0..8 {
         let id = r.flight();
         assert!(!r.a.flights[&id].think, "{n}");
         r.reply(id, Action::Click { x: 5 + 40 * n, y: 5 });
         r.done(false);
     }
-    assert_eq!(r.presses().len(), 45);
     let id = r.flight();
-    r.answers(id, vec![say_so("点了很多地方都没有反应", true)]);
-    assert!(r.a.task.finished.is_some());
+    r.reply(id, Action::Click { x: 325, y: 5 });
+    assert_eq!(r.presses().len(), 8);
+    assert!(r.a.task.repeat_blocked && r.a.paused.is_some());
+    assert!(r.a.task.finished.is_none(), "lack of progress is not task completion");
 }
 
 #[tokio::test]
-async fn a_question_gets_an_answer_and_that_can_end_the_task() {
-    let mut r = rig("reply");
-    r.hear("这个页面里哪个模型最便宜", 0.9, 0.3);
-    r.silence(800);
+async fn a_reply_only_answer_ends_the_turn_without_asking_the_same_question_again() {
+    for finished in [false, true] {
+        let mut r = rig(if finished { "reply-ended" } else { "reply-unfinished" });
+        r.hear("这个页面里哪个模型最便宜", 0.9, 0.3);
+        r.silence(800);
+        let id = r.flight();
+        r.answers(id, vec![say_so("最便宜的是 SDXL", finished)]);
+        assert!(r.a.task.finished.is_some() && r.a.task.resting);
+        assert!(r.a.task.steps.last().unwrap().private, "the answer is not written to the log file");
+        assert!(r.a.look.is_none() && r.a.flights.is_empty(), "a text answer needs neither a next-step request nor screenshot review");
+        r.silence(2000);
+        assert!(r.a.flights.is_empty() && r.marks() == ["r1"], "silence cannot produce another reply");
+        r.hear("每张图是多少钱", 0.9, 0.9);
+        let id = r.flight();
+        r.answers(id, vec![say_so("每张图约 0.2 分钱", true)]);
+        assert_eq!(r.marks(), ["r1", "r2"], "a new question still gets its own answer");
+        assert!(r.presses().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_named_task_reply_waits_for_new_input_instead_of_repeating_itself() {
+    let mut r = rig("reply-named");
+    r.hear("我讲你记", 0.9, 0.9);
     let id = r.flight();
-    r.answers(id, vec![say_so("最便宜的是 SDXL", false)]);
-    assert!(r.a.task.finished.is_none());
-    assert!(r.a.task.steps.last().unwrap().private, "the answer is not written to the log file");
-    assert_eq!(r.wait_for_question(), Some("next step"), "the task goes on");
-    let text = r.full();
-    assert!(text.contains("reply \"r1\" (finished=false) -> shown to the user") && text.contains("\"r1\": white reply on dark, line 1 \"最便宜的是 SDXL\""), "{text}");
+    r.answers(id, vec![Action::Task { name: Some("记录讲解".into()), lasting: true }, say_so("好，你说吧", false)]);
+    assert!(r.a.task.finished.is_none() && r.a.task.resting && r.a.task.lasting);
+    assert!(r.a.flights.is_empty() && r.a.look.is_none());
+    r.silence(2000);
+    assert!(r.a.flights.is_empty());
+}
+
+#[tokio::test]
+async fn a_text_reply_does_not_discard_new_words_that_arrived_while_it_was_written() {
+    let mut r = rig("reply-new-words");
+    r.hear("这是什么", 0.9, 0.9);
     let id = r.flight();
-    r.answers(id, vec![say_so("每张图约 0.2 分钱", true)]);
-    assert!(r.a.task.finished.is_some());
-    assert_eq!(r.marks(), ["r1", "r2"], "both are on the screen");
-    assert!(r.presses().is_empty(), "nothing was pressed for it");
+    r.reply(id, say_so("这是一张价目表", false));
+    r.a.on_heard("顺便把最便宜的圈出来", 0);
+    r.end(id);
+    assert!(r.a.task.finished.is_none(), "the old reply must not finish the newer request");
+    assert_eq!(r.wait_for_question(), Some("next step"));
 }
 
 fn say_so(text: &str, finished: bool) -> Action {
@@ -1140,7 +1274,7 @@ async fn drawing_on_and_on_is_only_pointed_out() {
     r.reply(id, Action::Click { x: 100, y: 100 });
     r.done(true);
     assert_eq!(r.presses(), ["click(100, 100)"]);
-    assert!(r.a.notes("next step", false, false).is_empty(), "a step is a new start");
+    assert!(!r.a.notes("next step", false, false).contains("你最近"), "an action clears the warning about answers without input");
 }
 
 #[tokio::test]
@@ -1283,10 +1417,7 @@ async fn texts_that_were_meant_to_stay_are_looked_at_again() {
         r.hear("哪个最便宜", 0.9, 0.9);
         let id = r.flight();
         r.answers(id, vec![Action::Reply { near: None, look: Look::default(), stay, text: "最便宜的是 SDXL".into(), finished: true }]);
-        // the look whether it can be read
-        assert_eq!(r.wait_for_question(), Some(REVIEW));
-        let id = r.flight();
-        r.answers(id, vec![Action::Done]);
+        assert!(r.a.look.is_none() && r.a.flights.is_empty(), "text-only answers are not immediately reviewed");
         r.a.task.finished = Some(Instant::now() - Duration::from_secs(4));
         r.silence(9000);
         assert!(r.a.task.heard.is_empty(), "the task is over");
@@ -1856,7 +1987,7 @@ async fn words_after_forgotten_talk_are_new_whatever_their_length() {
         r.a.on_heard("ok", 0);
         r.hands_done(true);
         let id = r.flight();
-        r.answers(id, vec![Action::Reply { near: None, look: Default::default(), stay: annotate::Stay::Keep, text: "点好了".into(), finished: true }]);
+        r.answers(id, vec![label("t1", 200, 200, "左边的按钮"), Action::Reply { near: None, look: Default::default(), stay: annotate::Stay::Keep, text: "点好了".into(), finished: true }]);
         r.a.task.silence_looks = SILENCE_LOOKS;
         r.a.task.last_heard = Instant::now() - Duration::from_secs(3);
         assert_eq!(r.wait_for_question(), Some(REVIEW));
@@ -2662,6 +2793,12 @@ async fn the_model_hears_what_became_of_each_step_of_its_list() {
 
 #[path = "push_to_talk_tests.rs"]
 mod push_to_talk_tests;
+#[path = "action_guard_tests.rs"]
+mod action_guard_tests;
+#[path = "repeat_guard_tests.rs"]
+mod repeat_guard_tests;
+#[path = "local_shortcuts_tests.rs"]
+mod local_shortcuts_tests;
 #[path = "open_mic_tests.rs"]
 mod open_mic_tests;
 #[path = "kept_tests.rs"]

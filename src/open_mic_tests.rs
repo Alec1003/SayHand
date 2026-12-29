@@ -138,6 +138,41 @@ async fn a_verdict_counts_only_for_all_of_the_words() {
 }
 
 #[tokio::test]
+async fn new_words_cannot_release_ahead_using_the_previous_utterances_verdict() {
+    for accept in [false, true] {
+        let mut r = open(if accept { "open-fresh-yes" } else { "open-fresh-no" });
+        r.said("我想问一下", 900, true);
+        r.verdict(0.99, false);
+        r.said("这是什么", 900, false);
+        let id = r.flight();
+        r.reply(id, say_so("这是一张价目表", false));
+        r.end(id);
+        assert!(r.marks().is_empty());
+        for _ in 0..5 { r.a.on_tick(); }
+        assert!(!r.a.go_ahead(r.a.task.heard.len()), "the previous verdict cannot approve newer words");
+        assert!(r.marks().is_empty() && r.presses().is_empty());
+        assert!(r.a.flights.values().filter(|f| f.known.heard == r.a.task.heard.len()).all(|f| f.ahead.is_some()), "no unbuffered request for the newer words may bypass the pending verdict");
+        r.verdict(if accept { 0.99 } else { 0.0 }, true);
+        assert_eq!(r.marks().len(), if accept { 1 } else { 0 });
+        assert!(r.a.flights.is_empty());
+        if accept { assert!(r.a.task.finished.is_some()); }
+    }
+}
+
+#[tokio::test]
+async fn a_new_open_mic_utterance_cannot_launch_an_unbuffered_quick_request() {
+    let mut r = open("open-quick-verdict");
+    r.said("我想问一下", 900, true);
+    r.verdict(0.99, false);
+    r.said("打开那个应用", 900, false);
+    let before = r.a.counter;
+    r.a.ask_quick(false);
+    assert_eq!(r.a.counter, before);
+    assert!(r.a.flights.values().filter(|f| f.known.heard == r.a.task.heard.len()).all(|f| f.ahead.is_some()));
+    assert!(r.presses().is_empty());
+}
+
+#[tokio::test]
 async fn nobody_has_paused_while_somebody_speaks() {
     let mut r = open("open-more");
     r.a.cfg.live.ask_every_ms = 0;

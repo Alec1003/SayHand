@@ -337,8 +337,14 @@ impl Agent {
         if self.session.is_none() || self.confirm.is_some() {
             return;
         }
+        if self.task.local && self.talks.front().is_some_and(|t| !t.so_far.is_empty()) {
+            self.stop_task("新的指令");
+        }
         let paused = self.paused.map(|(t, _)| t);
         let Some(t) = self.talks.front_mut().filter(|t| t.words.is_none() && t.stop.is_none() && !phrases::is_finished(&t.so_far)) else { return };
+        if self.cfg.model.local_commands && crate::local_commands::candidate(&t.so_far) {
+            return;
+        }
         // whoever takes the mouse while talking goes on when they have said it
         if paused.is_some_and(|p| p > t.since) {
             return;
@@ -391,6 +397,10 @@ impl Agent {
     }
 
     fn go_on_again(&mut self) {
+        if std::mem::take(&mut self.task.repeat_blocked) {
+            self.task.submissions.clear();
+            self.no_trouble();
+        }
         if self.paused.take().is_some() {
             self.log.ev("resume", json!({}));
             say!("▶ 继续");
@@ -414,6 +424,7 @@ impl Agent {
 
     /// The answer to the first `len` bytes, asked for ahead of time, may do what it wants to do. False: there is none.
     pub(super) fn go_ahead(&mut self, len: usize) -> bool {
+        if self.awaiting_address() { return false; }
         self.drop_flights(|f| f.ahead.is_some() && f.known.heard < len);
         let Some((id, f)) = self.flights.iter_mut().find(|(_, f)| f.ahead.is_some()) else { return false };
         // at most the end of the sentence has come since then
@@ -440,6 +451,7 @@ impl Agent {
         (t.last_heard, t.touched, t.finished) = (now, now, None);
         (t.engaged, t.addressed, t.think, t.open) = (true, 1.0, false, open);
         t.spoken_to();
+        t.judged = t.heard.len();
     }
 
     pub(super) fn on_written(&mut self, id: u64, words: Result<String, String>, left: Unwritten) {
@@ -563,6 +575,9 @@ impl Agent {
         let over = !answers && phrases::is_finished(words) && self.acting.is_none();
         if over && !self.teaching() {
             return self.stop_task("用户结束");
+        }
+        if !answers && !unseen && self.try_local(words, since, now) {
+            return;
         }
         // nothing decided before these words may still be carried out if the request is turning around
         if !answers && phrases::turned_around(words, new.len()) && (self.acting.is_some() || !self.flights.is_empty()) {

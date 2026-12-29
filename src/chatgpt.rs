@@ -298,8 +298,10 @@ impl Plan {
         if let Some(text) = b["input"].as_str() {
             b["input"] = json!([{"role": "user", "content": text}]);
         }
-        let all = b["tools"].take();
-        b["tools"] = json!([{"type": "namespace", "name": "pc", "description": "Everything you can do on the user's PC.", "tools": all}]);
+        if b.get("tools").is_some_and(Value::is_array) {
+            let all = b["tools"].take();
+            b["tools"] = json!([{"type": "namespace", "name": "pc", "description": "Everything you can do on the user's PC.", "tools": all}]);
+        }
         let fast = b.remove("service_tier").is_some_and(|t| t == "fast" || t == "priority");
         if fast && !self.plain.load(Relaxed) {
             b.insert("service_tier".into(), json!("priority"));

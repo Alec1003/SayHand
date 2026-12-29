@@ -98,7 +98,7 @@ section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
-section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
+section!(Model { provider: String = OPENAI.into(), local_commands: bool = true, session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 5000 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
 section!(Price { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0 });
@@ -419,7 +419,7 @@ impl Config {
             halves: l.halves.unwrap_or(base.halves),
             show_press: l.show_press.unwrap_or(base.show_press),
             second_look: l.second_look.unwrap_or(base.second_look) && api == Api::DeepSeek,
-            ahead: l.ahead.unwrap_or(base.ahead) && api == Api::DeepSeek,
+            ahead: l.ahead.unwrap_or(base.ahead),
             twice: l.twice.unwrap_or(base.twice) && api == Api::DeepSeek,
             plain_after_ms: if api == Api::DeepSeek { l.plain_after_ms.unwrap_or(base.plain_after_ms) } else { 0 },
             keep_tokens: l.keep_tokens.unwrap_or(base.keep_tokens),
@@ -485,8 +485,8 @@ impl Config {
     fn check(&self) -> Result<(), String> {
         let (b, live, transcriber) = (&self.provider, self.duplex(), self.transcriber()?);
         let section = format!("[provider.{}]", b.name);
-        if self.hears_all() && b.api != Api::DeepSeek {
-            return Err(format!("{section} live = \"{DEEPSEEK}\" 需要 DeepSeek 的模型；OpenAI 可用 \"gpt-live-1.2\"，或设为 \"\" 按住说话"));
+        if self.hears_all() && !self.provider.transcribe.trim().eq_ignore_ascii_case(DEEPSEEK) {
+            return Err(format!("{section} live = \"{DEEPSEEK}\" 需要 transcribe = \"deepseek\"；OpenAI 可用 \"gpt-live-1.2\"，或设为 \"\" 按住说话"));
         }
         if let Some(n) = self.transcribe.keys().find(|n| Api::named(n).is_none()) {
             return Err(format!("[transcribe.{n}] 不支持，可用：{OPENAI}、{DEEPSEEK}"));
@@ -715,6 +715,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn openai_can_opt_in_to_preparing_the_first_step() {
+        assert!(!read("").unwrap().provider.ahead);
+        let text = "[provider.openai]\nauth = \"chatgpt\"\nlive = \"deepseek\"\ntranscribe = \"deepseek\"\nahead = true";
+        let c = read(text).unwrap();
+        assert!(c.provider.ahead && c.hears_all());
+        assert_eq!(c.provider.api, Api::OpenAi);
+        assert!(!read(&text.replace("ahead = true", "ahead = false")).unwrap().provider.ahead);
+        let custom = read("[model]\nprovider = \"custom\"\n[provider.custom]\napi = \"openai\"\nahead = true").unwrap();
+        assert!(custom.provider.ahead);
+    }
+
     /// What is different for OpenAI must not be on in the delivered file, or it would not be different; and the file says both values.
     #[test]
     fn the_delivered_file_leaves_open_what_is_different_for_openai() {
@@ -820,6 +832,11 @@ mod tests {
         assert_eq!(how(with("gpt-live-1.2").unwrap()), (false, false, Some("gpt-live-1.2".into())));
         let e = read("[provider.openai]\nlive = \"deepseek\"").unwrap_err();
         assert!(e.contains("[provider.openai]") && e.contains("gpt-live-1.2"), "{e}");
+        // with DeepSeek as the transcriber, an OpenAI model is talked to all the time through DeepSeek, not through OpenAI's Live
+        let c = read("[provider.openai]\nlive = \"deepseek\"\ntranscribe = \"deepseek\"").unwrap();
+        assert!(c.hears_all() && c.duplex().is_none());
+        let e = read("[provider.openai]\nlive = \"deepseek\"\ntranscribe = \"openai\"").unwrap_err();
+        assert!(e.contains("transcribe"), "{e}");
     }
 
     #[test]

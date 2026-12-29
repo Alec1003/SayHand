@@ -517,30 +517,75 @@ impl Vision {
         p.told(error)
     }
 
+    /// Short text answers use JSON with an API key, and the plan's streaming response format when signed in.
+    async fn text_answer(&self, to: &Provider, mut body: Value) -> Result<Value> {
+        let Some(plan) = self.auth.plan() else { return self.send_by(to, body).await?.json().await.context("回答无法读取") };
+        body["stream"] = json!(true);
+        body["reasoning"]["effort"] = json!(to.effort);
+        // The subscription endpoint does not accept these API-only generation options.
+        for key in ["max_output_tokens", "top_logprobs", "include"] {
+            body.as_object_mut().expect("object").remove(key);
+        }
+        plan.fit(&mut body)?;
+        let mut pieces = Pieces::Http { buf: vec![], stream: Box::pin(self.send_by(to, body).await?.bytes_stream()) };
+        while let Some(e) = pieces.next().await? {
+            match e["type"].as_str().unwrap_or("") {
+                "response.completed" => return Ok(e["response"].clone()),
+                "error" | "response.failed" | "response.incomplete" => {
+                    self.told(if e["error"].is_object() { &e } else { &e["response"]["error"] })?;
+                    bail!("{}", e.to_string().chars().take(300).collect::<String>());
+                }
+                _ => {}
+            }
+        }
+        bail!("连接提前结束")
+    }
+
+    fn settle_text(&self, hold: Hold, response: &Value, kind: &str) {
+        let plan = self.auth.plan().is_some();
+        let tier = if plan { &self.provider.tier } else { "" };
+        let worth = token_cost(&self.provider.model, &self.provider.price, tier, &response["usage"]);
+        let mut info = json!({"model": self.provider.model, kind: true, "usage": response["usage"]});
+        if plan {
+            info["worth"] = json!(worth);
+        }
+        hold.settle(if plan { 0.0 } else { worth }, info);
+    }
+
     /// How probable it is that the last line somebody near the computer has said is meant for us. `before`: the lines before it.
     pub async fn meant(&self, before: &str, last: &str, hold: Hold) -> Result<f64, String> {
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "top_logprobs": 5, "include": ["message.output_text.logprobs"],
-            "instructions": self.prompts.note("meant", &[]), "input": format!("{before}最后一行：{last}")});
+        let (m, openai) = (&self.provider, self.provider.api == Api::OpenAi);
+        let mut body = json!({"model": m.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "top_logprobs": 5, "include": ["message.output_text.logprobs"],
+            "instructions": self.prompts.note("meant", &[]), "input": [{"role": "user", "content": format!("{before}最后一行：{last}")}]});
+        if openai {
+            (body["store"], body["service_tier"]) = (json!(false), json!(m.tier));
+        }
         let ask = async {
             // the strict address is for functions, and what it may not like here would count against it everywhere
             let usual = Provider { loose: Arc::new(AtomicBool::new(true)), ..self.provider.clone() };
-            let r: Value = self.send_by(&usual, body).await?.json().await?;
-            hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "meant": true, "usage": r["usage"]}));
+            let r = self.text_answer(&usual, body).await?;
+            self.settle_text(hold, &r, "meant");
             says_yes(&r).context("回答既不是“是”也不是“否”")
         };
-        tokio::time::timeout(MEANT, ask).await.map_err(|_| "超时".to_string())?.map_err(|e| self.auth.redact(&format!("{e:#}")))
+        let timeout = if self.auth.plan().is_some() { SILENT } else { MEANT };
+        tokio::time::timeout(timeout, ask).await.map_err(|_| "超时".to_string())?.map_err(|e| self.auth.redact(&format!("{e:#}")))
     }
 
     /// Whether somebody who has said so much, and is still talking, can be helped already.
     pub async fn clear(&self, words: &str, hold: Hold) -> Result<bool, String> {
-        let body = json!({"model": self.provider.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "instructions": self.prompts.note("clear", &[]), "input": format!("听到的：{words}")});
+        let (m, openai) = (&self.provider, self.provider.api == Api::OpenAi);
+        let mut body = json!({"model": m.model, "reasoning": {"effort": "none"}, "max_output_tokens": 8, "instructions": self.prompts.note("clear", &[]), "input": [{"role": "user", "content": format!("听到的：{words}")}]});
+        if openai {
+            (body["store"], body["service_tier"]) = (json!(false), json!(m.tier));
+        }
         let ask = async {
-            let r: Value = self.send(body).await?.json().await?;
-            hold.settle(token_cost(&self.provider.model, &self.provider.price, "", &r["usage"]), json!({"model": self.provider.model, "clear": true, "usage": r["usage"]}));
+            let r = self.text_answer(&self.provider, body).await?;
+            self.settle_text(hold, &r, "clear");
             let said = r["output"].as_array().into_iter().flatten().filter_map(|o| o["content"].as_array()).flatten().filter_map(|c| c["text"].as_str()).collect::<String>();
             anyhow::Ok(said.trim().starts_with('能'))
         };
-        tokio::time::timeout(SECOND_LOOK, ask).await.map_err(|_| "too late".to_string())?.map_err(|e| self.auth.redact(&format!("{e:#}")))
+        let timeout = if self.auth.plan().is_some() { SILENT } else { SECOND_LOOK };
+        tokio::time::timeout(timeout, ask).await.map_err(|_| "too late".to_string())?.map_err(|e| self.auth.redact(&format!("{e:#}")))
     }
 
     /// What the user wants to be different about their preferences from now on. `said`: their own words, and nothing else gets here, so nothing
@@ -764,10 +809,9 @@ impl Vision {
                     bail!("{}", e.to_string().chars().take(300).collect::<String>())
                 }
                 _ => {
-                    if self.lenient() {
-                        let thought = e["delta"].as_str().filter(|_| e["type"] == "response.reasoning_text.delta");
-                        on(*size, thought.map_or(ModelEv::Alive, |t| ModelEv::Thought(t.into())));
-                    }
+                    // Even before an action is complete, streaming activity means the request is making progress.
+                    let thought = e["delta"].as_str().filter(|_| self.lenient() && e["type"] == "response.reasoning_text.delta");
+                    on(*size, thought.map_or(ModelEv::Alive, |t| ModelEv::Thought(t.into())));
                     let mut came = vec![];
                     let read = reader.feed(&e, &mut |e| came.push(e));
                     for e in came {
@@ -1060,6 +1104,43 @@ mod tests {
             json!({"type": "response.completed", "response": {"service_tier": "default", "usage": {"input_tokens": 1000, "output_tokens": 0}}}),
         ];
         (200, all.iter().map(|e| format!("event: x\ndata: {e}\n\n")).collect())
+    }
+
+    #[tokio::test]
+    async fn listening_judgments_use_the_subscription_protocol() {
+        let sent = Arc::new(Mutex::new(vec![]));
+        let captured = sent.clone();
+        let url = server(move |request| {
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: Value = serde_json::from_str(body).unwrap();
+            let mut requests = captured.lock().unwrap();
+            let text = if requests.is_empty() { "是" } else { "能" };
+            requests.push(body);
+            let response = json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
+                "usage": {"input_tokens": 1000, "output_tokens": 1}});
+            (200, format!("data: {}\n\ndata: {}\n\n", json!({"type": "response.output_text.delta", "delta": text}),
+                json!({"type": "response.completed", "response": response})))
+        }).await;
+        let (plan, dir) = signed_in("listening", 3600, "");
+        let provider = Provider { url, ..Provider::default() };
+        let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), provider.price.clone()).unwrap().on_plan(true);
+        let vision = Vision { http: client().unwrap(), auth: Auth::Plan(plan), provider, quality: 85, prompts: Arc::default(), case: Case::default(), line: None };
+        let hold = || ledger.hold(&vision.provider.model, &vision.provider.tier, 0).unwrap();
+        assert_eq!(vision.meant("", "打开记事本", hold()).await.unwrap(), 1.0);
+        assert!(vision.clear("打开记事本", hold()).await.unwrap());
+        assert!(ledger.worth() > 0.0);
+        for body in sent.lock().unwrap().iter() {
+            assert_eq!((&body["service_tier"], &body["stream"], &body["store"]), (&json!("priority"), &json!(true), &json!(false)));
+            assert!(body["input"].is_array());
+            for key in ["tools", "max_output_tokens", "top_logprobs", "include"] {
+                assert!(body.get(key).is_none(), "{key}: {body}");
+            }
+        }
+        let costs = std::fs::read_to_string(dir.join("costs.jsonl")).unwrap();
+        let charges: Vec<Value> = costs.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert!(charges.len() == 2 && charges.iter().all(|charge| charge["usd"] == 0.0), "{costs}");
+        drop((vision, ledger));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

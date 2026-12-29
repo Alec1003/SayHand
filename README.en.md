@@ -12,7 +12,7 @@ Operate a Windows PC by voice. You say what you want; a model looks at screensho
 
 - **It starts before you have finished.** As soon as it has heard enough, it opens the program or begins the search, and corrects itself if the rest of the sentence does not fit.
 - **It does not take your mouse.** It has a pointer of its own and borrows the system pointer only for the moment of a click. Click or press a key and it stops; keep still for a few seconds and it goes on.
-- **It works with any program.** It only sees screenshots and only sends mouse and keyboard input. No browser extension, no accessibility API.
+- **It works across apps.** Complex tasks use screenshots and mouse and keyboard input, without a browser extension. Explicit button commands first try the foreground window's accessibility controls.
 - **No window in your way.** There is only a small ball at the top of the screen. While it works, the name of the task and a stop button appear beside it.
 
 Written in Rust. Works with OpenAI (an API key or a ChatGPT plan) and DeepSeek; other services with a compatible Responses API can be added.
@@ -75,13 +75,18 @@ The settings window has only what is needed most. Everything else is in `setting
 
 ## How it works, in short
 
-The program only takes screenshots and only sends mouse and keyboard input. One event loop in [agent.rs](src/agent.rs) decides when to ask, act and stop. For the details, read the code; most source files begin with a short explanation.
+The program primarily uses screenshots and mouse and keyboard input. The local command path also reads Windows UI Automation controls in the foreground window. One event loop in [agent.rs](src/agent.rs) decides when to ask, act and stop. For the details, read the code; most source files begin with a short explanation.
+
+- **Explicit simple commands run locally.** Open an installed app, scroll, press a shortcut or type literal text without model planning or a model verification request. Named buttons require a unique visible, enabled accessibility match; unresolved targets fall back to the model. [Command reference](docs/LOCAL_COMMANDS.zh-CN.md), [local_commands.rs](src/local_commands.rs)
 
 - **Several steps per answer, carried out while it arrives.** A step runs as soon as it is complete, without waiting for the ones after it. [action.rs](src/action.rs), [vision.rs](src/vision.rs)
+- **Completion stops further input.** A completed task ignores late actions from the same response and discards pending input. Each action batch is followed by a check of the user's requested outcomes.
+- **Unproductive actions are bounded.** A general guard detects repeated clicks, short action cycles, consecutive attempts with no detected change, and reopening the same app. It pauses without claiming success. Visible progress, explicitly requested repetition, and passive monitoring are handled separately. [action_guard.rs](src/action_guard.rs)
+- **Repeated text submissions pause execution.** For the same instruction and window, entering the same text and pressing Enter again is blocked when the view is nearly unchanged. Changing views permit at most one retry of the same submission. A pause does not mean success, and requires a new instruction or an explicit retry to resume. [repeat_guard.rs](src/repeat_guard.rs)
 - **One more look before each click.** If the window in front or the small area around the target is no longer as in the screenshot, it does not click but asks again with a new screenshot. [executor.rs](src/executor.rs)
 - **The system pointer is borrowed briefly.** It waits until your mouse is still, clicks, and puts the pointer back, including any movement you made meanwhile. [pointer_lease.rs](src/pointer_lease.rs)
 - **The model is asked while you are still speaking.** The prompt tells it to begin with steps that can be undone. When you change your mind, steps not yet carried out are dropped at once. [write_along.rs](src/write_along.rs), [phrases.rs](src/phrases.rs)
-- **During a task, everything you say goes to the model doing it.** Only when idle is it first decided whether you are talking to the assistant. [listener.rs](src/listener.rs), [open_mic.rs](src/open_mic.rs)
+- **During model-driven tasks, speech goes to the model doing the work.** When idle, intent is checked first; explicit local commands are handled on device before model routing. [listener.rs](src/listener.rs), [open_mic.rs](src/open_mic.rs)
 - **It can look back at what was there only for a moment.** The squares of the screen that changed are kept in memory for up to 20 seconds and are used only when the model asks. [replay.rs](src/replay.rs)
 - **Drawings follow the content.** When the page scrolls, the lines and boxes move with it. [track.rs](src/track.rs)
 - **DeepSeek looks twice at narrow targets.** The area is enlarged and checked again before the click. [crops.rs](src/crops.rs)
@@ -112,7 +117,7 @@ At published prices, "Normal" in the settings costs about half as much as "Fast"
 
 This project has no server and collects no data. Data goes from your PC directly to the provider you choose, under your account and that provider's terms:
 
-- **Every step:** a screenshot of one display, the text of the conversation and your preferences. Requests to OpenAI are sent with `store: false`; the provider's own retention rules still apply.
+- **Steps that need model planning:** a screenshot of one display, the text of the conversation and your preferences. Requests to OpenAI are sent with `store: false`; the provider's own retention rules still apply. Successfully matched local commands do not send decision-model requests; voice still uses the transcription service described below.
 - **Holding a key to talk:** only the sound while you hold it.
 - **Just talking, GPT:** the sound of the microphone for as long as the session is open; with `watch = true`, the screen as well.
 - **Just talking, DeepSeek:** any sound your PC takes for a voice, whoever is speaking, is sent for transcription. The last seven lines are used as text to decide whether the assistant was meant. The first sentence after a quiet minute is sent together with a screenshot, before it is known whether it was meant for the assistant; `ahead = false` prevents this.

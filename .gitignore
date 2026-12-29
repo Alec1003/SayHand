@@ -6,6 +6,7 @@
 *.pem
 
 # working files of a local installation
+/dist/
 /settings.toml
 /prompts/
 /logs/

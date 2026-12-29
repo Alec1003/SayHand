@@ -188,6 +188,9 @@ impl Agent {
         self.coming = more;
         self.task.open = more && !self.task.heard.is_empty();
         if !more {
+            if let Some(buffer) = self.local_buffer.take() {
+                self.on_words(&buffer.text, buffer.began, buffer.ended, false);
+            }
             return;
         }
         let now = Instant::now();
@@ -208,6 +211,22 @@ impl Agent {
         if began + DEAF < self.deaf_until {
             return;
         }
+        let (text, began) = match self.local_buffer.take() {
+            Some(buffer) => (crate::transcriber::join(&[buffer.text, text.into()]), buffer.began),
+            None => (text.to_string(), began),
+        };
+        let text = text.as_str();
+        if more && self.task.local && self.confirm.is_none() {
+            self.stop_task("新的指令");
+        }
+        if self.cfg.model.local_commands && self.confirm.is_none() && more && crate::local_commands::candidate(text) {
+            if self.task.local { self.stop_task("新的指令"); }
+            self.local_buffer = Some(super::local_shortcuts::Buffer { text: text.into(), began, ended });
+            return;
+        }
+        if !more && self.try_local(text, began, ended) {
+            return;
+        }
         let gap = began.saturating_duration_since(self.task.last_heard) > LINE_GAP;
         let letters = |c: Option<char>| c.is_some_and(|c| c.is_ascii() && !c.is_whitespace());
         let between = match self.task.heard.chars().last() {
@@ -219,6 +238,8 @@ impl Agent {
         let since_audio = self.log.since_audio().unwrap_or_default().saturating_sub(ended.elapsed());
         self.monitor.heard(&format!("{}{text}", between.trim_matches('\n')), Instant::now());
         self.take_down(&format!("{between}{text}"), began, ended, since_audio.as_millis() as u64);
+        let heard = self.task.heard.len();
+        self.drop_flights(|f| f.quick && !f.used && f.known.heard < heard);
         self.task.open = more;
         // it is in the hands of whoever is at work, who sees it at the next look: the pause is long enough by the time the words are here
         if self.open() && self.confirm.is_none() && self.paused.is_none() {
@@ -228,7 +249,7 @@ impl Agent {
         self.judge(false);
     }
 
-    fn log_line(&mut self, text: &str, began: Instant, ended: Instant) {
+    pub(super) fn log_line(&mut self, text: &str, began: Instant, ended: Instant) {
         match self.lines.back_mut().filter(|l| !l.ours && began.saturating_duration_since(l.at) <= LINE_GAP) {
             Some(l) => {
                 l.at = ended;
@@ -263,7 +284,7 @@ impl Agent {
     }
 
     /// Ask whether the last line is meant for us. `again`: the first answer did not come.
-    fn judge(&mut self, again: bool) {
+    pub(super) fn judge(&mut self, again: bool) {
         let Some((before, last)) = self.last_line() else { return };
         let hold = || self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, 0);
         let Some(meant) = hold() else { return };
@@ -296,7 +317,7 @@ impl Agent {
             return;
         }
         let before = self.counter;
-        self.ask_quick(false);
+        self.prepare_quick(false);
         self.ask(AHEAD);
         self.flights.iter_mut().filter(|(id, _)| **id > before).for_each(|(_, f)| f.ahead = Some(vec![]));
     }
